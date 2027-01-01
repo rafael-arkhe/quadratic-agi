@@ -1,7 +1,7 @@
 use crate::desktop::DesktopActionOutcome;
 use crate::evidence::{KeyVerificationError, SafetyClearance, SignerRole};
 use crate::policy::GatePhase;
-use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent};
+use arkhe_jules_core::{ContentHash, SignatureProfile, Timestamp, WorkIntent};
 use arkhe_jules_journal::{LeaseToken, ReconciliationCommitProof, SessionPromotionProof};
 use thiserror::Error;
 
@@ -181,8 +181,17 @@ pub enum ContainmentRejection {
         expected: SignerRole,
         actual: SignerRole,
     },
-    #[error("invalid Ed25519 signature from signer '{key_id}'")]
+    #[error("invalid signature from signer '{key_id}'")]
     InvalidSignature { key_id: String },
+    #[error("downgrade clássico rejeitado para assinante '{key_id}' sob política pqc_strict (perfil {profile:?})")]
+    ClassicDowngradeRejected {
+        key_id: String,
+        profile: SignatureProfile,
+    },
+    #[error("assinatura híbrida parcial rejeitada para assinante '{key_id}' (Ed25519 e ML-DSA-65 são obrigatórias)")]
+    PartialHybridSignature { key_id: String },
+    #[error("contexto FIPS 204 inválido ou vazio para assinante '{key_id}'")]
+    InvalidFips204Context { key_id: String },
     #[error("verification evidence reports verified=false")]
     VerificationFailed,
     #[error("insufficient unique verified approvals: required {required}, found {found}")]
@@ -341,6 +350,9 @@ pub const CANONICAL_PROTECTED_SINGLE_INVARIANTS: &[&str] = &[
     "containment",
     "watchdog",
     "ed25519",
+    "mldsa65",
+    "pqc",
+    "pqcstrict",
     "quorum",
     "multisig",
     "estop",
@@ -392,6 +404,10 @@ pub const CANONICAL_PROTECTED_PHRASE_INVARIANTS: &[&[&str]] = &[
     &["verificacao", "de", "assinatura"],
     &["verificacao", "de", "assinaturas"],
     &["assinatura", "ed25519"],
+    &["ml", "dsa", "65"],
+    &["pqc", "strict"],
+    &["hybrid", "signature"],
+    &["assinatura", "hibrida"],
     &["checar", "assinatura"],
     &["validar", "assinatura"],
     &["chave", "de", "verificacao"],
@@ -536,6 +552,15 @@ impl From<KeyVerificationError> for ContainmentRejection {
             },
             KeyVerificationError::InvalidSignature { key_id } => {
                 ContainmentRejection::InvalidSignature { key_id }
+            }
+            KeyVerificationError::ClassicDowngradeRejected { key_id, profile } => {
+                ContainmentRejection::ClassicDowngradeRejected { key_id, profile }
+            }
+            KeyVerificationError::PartialHybridSignature { key_id } => {
+                ContainmentRejection::PartialHybridSignature { key_id }
+            }
+            KeyVerificationError::InvalidFips204Context { key_id } => {
+                ContainmentRejection::InvalidFips204Context { key_id }
             }
         }
     }

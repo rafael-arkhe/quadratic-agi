@@ -9,6 +9,7 @@
 //!   SSRF e DNS rebinding (metadados em nuvem, link-local, RFC1918, CGNAT, ULA,
 //!   unspecified, multicast/reservados e loopback conforme política).
 
+use crate::pqc::{build_pqc_tls_client_config, TlsPqcProfile};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::ClientBuilder;
@@ -348,14 +349,51 @@ pub fn hardened_http_client_builder(
     )
 }
 
+/// Variante de [`hardened_http_client_builder`] que permite selecionar explicitamente
+/// o perfil TLS pós-quântico ([`TlsPqcProfile`], ex.: `HybridX25519MlKem768` ou
+/// `PqcStrictX25519MlKem768Only`).
+pub fn hardened_http_client_builder_with_tls_profile(
+    policy: EgressPolicy,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    tls_profile: TlsPqcProfile,
+) -> ClientBuilder {
+    hardened_http_client_builder_with_resolver_and_tls_profile(
+        Arc::new(SafeEgressResolver::new(policy)),
+        connect_timeout,
+        request_timeout,
+        tls_profile,
+    )
+}
+
 /// Variante de [`hardened_http_client_builder`] que aceita um [`SafeEgressResolver`]
-/// explícito (por exemplo, construído via [`SafeEgressResolver::with_inner`]).
+/// explícito (por exemplo, construído via [`SafeEgressResolver::with_inner`]),
+/// configurando TLS 1.3 com KEM híbrido pós-quântico `X25519MLKEM768`.
 pub fn hardened_http_client_builder_with_resolver(
     resolver: Arc<SafeEgressResolver>,
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> ClientBuilder {
+    hardened_http_client_builder_with_resolver_and_tls_profile(
+        resolver,
+        connect_timeout,
+        request_timeout,
+        TlsPqcProfile::HybridX25519MlKem768,
+    )
+}
+
+/// Variante completa de [`hardened_http_client_builder`] com [`SafeEgressResolver`]
+/// e [`TlsPqcProfile`] explícitos.
+pub fn hardened_http_client_builder_with_resolver_and_tls_profile(
+    resolver: Arc<SafeEgressResolver>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    tls_profile: TlsPqcProfile,
+) -> ClientBuilder {
+    let tls_config = build_pqc_tls_client_config(tls_profile, None, None)
+        .expect("configuração TLS 1.3 PQC padrão com webpki-roots deve ser válida");
     reqwest::Client::builder()
+        .use_preconfigured_tls(tls_config)
         .no_proxy()
         .redirect(RedirectPolicy::none())
         .connect_timeout(connect_timeout)

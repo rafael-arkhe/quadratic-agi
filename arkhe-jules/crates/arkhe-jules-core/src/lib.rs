@@ -22,8 +22,9 @@ pub use diff_paths::{
     parse_diff_paths_and_symlinks, split_diff_git_paths, unquote_git_path,
 };
 pub use egress::{
-    hardened_http_client_builder, hardened_http_client_builder_with_resolver, EgressError,
-    EgressPolicy, SafeEgressResolver,
+    hardened_http_client_builder, hardened_http_client_builder_with_resolver,
+    hardened_http_client_builder_with_resolver_and_tls_profile,
+    hardened_http_client_builder_with_tls_profile, EgressError, EgressPolicy, SafeEgressResolver,
 };
 pub use error::ArkheError;
 pub use hash::ContentHash;

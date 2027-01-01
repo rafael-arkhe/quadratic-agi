@@ -2,14 +2,13 @@
 //! e persistência atômica de ordens de quarentena (`NetworkQuarantineOrder`) para o
 //! `arkhe-jules-daemon`.
 
-use crate::l10_quarantine::L10BlockError;
+use crate::l10_quarantine::{verify_quarantine_order_pqc_any_trusted, L10BlockError};
 use arkhe_federation_proto::{
-    ensure_protocol_version, sign_correlated_audit_record, verify_quarantine_order_any_trusted,
-    CorrelatedAuditRecord, CrossValidationAttestation, NetworkQuarantineOrder,
-    WorkloadIdentityBinding, PROTOCOL_VERSION,
+    ensure_protocol_version, sign_correlated_audit_record, CorrelatedAuditRecord,
+    CrossValidationAttestation, NetworkQuarantineOrder, WorkloadIdentityBinding, PROTOCOL_VERSION,
 };
-use arkhe_jules_core::parse_strict_json_str;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use arkhe_jules_core::{parse_strict_json_str, PqcSignaturePolicy, PqcVerifyingKeyMaterial};
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -604,10 +603,12 @@ pub(crate) fn persist_quarantine_order_atomic(
     write_result
 }
 
-/// Carrega e revalida a assinatura Ed25519 da ordem de quarentena persistida em disco.
+/// Carrega e revalida a assinatura (Ed25519 legado, híbrida Ed25519+ML-DSA-65 ou ML-DSA-65)
+/// da ordem de quarentena persistida em disco sob a política PQC configurada.
 pub(crate) fn load_and_verify_persisted_order(
     state_path: &Path,
-    trusted_keys: &[VerifyingKey],
+    trusted_keys: &[PqcVerifyingKeyMaterial],
+    pqc_policy: PqcSignaturePolicy,
 ) -> Result<Option<NetworkQuarantineOrder>, String> {
     let exists = state_path.try_exists().map_err(|e| {
         format!(
@@ -636,7 +637,7 @@ pub(crate) fn load_and_verify_persisted_order(
     ensure_protocol_version(&order.protocol_version).map_err(|err| {
         format!("FAIL_CLOSED: persisted quarantine order protocol invalid: {err}")
     })?;
-    verify_quarantine_order_any_trusted(&order, trusted_keys).map_err(|err| {
+    verify_quarantine_order_pqc_any_trusted(&order, trusted_keys, pqc_policy).map_err(|err| {
         format!("FAIL_CLOSED: persisted quarantine order signature invalid: {err}")
     })?;
     Ok(Some(order))

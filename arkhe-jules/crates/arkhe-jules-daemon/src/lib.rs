@@ -32,7 +32,8 @@ pub use journal_actor::{
 };
 pub use kms::{HttpKmsSigner, KmsTlsConfig};
 pub use l10_quarantine::{
-    read_correlated_audit_log, L10BlockError, L10QuarantineGuard, DEFAULT_AUDIT_QUEUE_CAPACITY,
+    read_correlated_audit_log, sign_quarantine_order_pqc, verify_quarantine_order_pqc_any_trusted,
+    L10BlockError, L10QuarantineGuard, DEFAULT_AUDIT_QUEUE_CAPACITY,
 };
 pub use policy::{approval_evidence_hash, promotion_approval_hash, JulesPolicy};
 pub use prereg_lock::{

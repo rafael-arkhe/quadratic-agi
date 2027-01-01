@@ -7,8 +7,13 @@ use crate::l10_audit_store::{
     AuditChainState, AuditReplyChannel, AuditWriteCommand, AuditWriterActor, OpenAuditFile,
 };
 use arkhe_federation_proto::{
-    ensure_protocol_version, sign_quarantine_ack, verify_quarantine_order_any_trusted,
-    CorrelatedAuditRecord, NetworkQuarantineOrder, OodHoldState, QuarantineAck, PROTOCOL_VERSION,
+    canonical_quarantine_order_digest, ensure_protocol_version, sign_quarantine_ack,
+    CorrelatedAuditRecord, NetworkQuarantineOrder, OodHoldState, QuarantineAck,
+    DOMAIN_NETWORK_QUARANTINE, PROTOCOL_VERSION,
+};
+use arkhe_jules_core::{
+    PqcSignaturePolicy, PqcSigningKeyMaterial, PqcVerifyingKeyMaterial,
+    JULES_L10_QUARANTINE_FIPS204_CONTEXT,
 };
 use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -21,6 +26,98 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 /// Capacidade padrão da fila limitada do ator de escrita de auditoria correlacionada L10.
 pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 256;
+
+fn quarantine_order_preimage(order: &NetworkQuarantineOrder) -> ([u8; 32], Vec<u8>) {
+    let digest = canonical_quarantine_order_digest(order);
+    let mut preimage = Vec::with_capacity(DOMAIN_NETWORK_QUARANTINE.len() + digest.len());
+    preimage.extend_from_slice(DOMAIN_NETWORK_QUARANTINE);
+    preimage.extend_from_slice(&digest);
+    (digest, preimage)
+}
+
+/// Assina uma `NetworkQuarantineOrder` usando o material de chave PQC (`Ed25519Legacy`,
+/// `HybridEd25519MlDsa65` ou `MlDsa65`) com o domínio canônico da federação e contexto FIPS 204
+/// não vazio (`JULES_L10_QUARANTINE_FIPS204_CONTEXT`).
+pub fn sign_quarantine_order_pqc(
+    order: &mut NetworkQuarantineOrder,
+    key: &PqcSigningKeyMaterial,
+) -> Result<[u8; 32], String> {
+    let (digest, preimage) = quarantine_order_preimage(order);
+    let sig = key
+        .sign_envelope(&preimage, JULES_L10_QUARANTINE_FIPS204_CONTEXT)
+        .map_err(|err| {
+            format!("FAIL_CLOSED: falha ao assinar NetworkQuarantineOrder PQC: {err}")
+        })?;
+    let sig_bytes = sig.to_bytes().map_err(|err| {
+        format!("FAIL_CLOSED: falha ao serializar envelope de assinatura PQC: {err}")
+    })?;
+    let vk_bytes = key
+        .verifying_key()
+        .and_then(|vk| vk.to_bytes())
+        .map_err(|err| {
+            format!("FAIL_CLOSED: falha ao serializar chave pública PQC da quarentena: {err}")
+        })?;
+    order.canonical_digest = digest.to_vec();
+    order.signer_public_key = vk_bytes;
+    order.signature = sig_bytes;
+    Ok(digest)
+}
+
+/// Verifica uma `NetworkQuarantineOrder` contra o conjunto de chaves confiáveis PQC sob
+/// `pqc_policy` em modo fail-closed.
+///
+/// - Sob `PqcSignaturePolicy::PqcStrict`, ordens assinadas apenas com `Ed25519` são rejeitadas.
+/// - Em modo híbrido (`HybridEd25519MlDsa65`), ambas as assinaturas (`Ed25519` e `ML-DSA-65`) são
+///   obrigatórias e verificadas contra `DOMAIN_NETWORK_QUARANTINE || canonical_digest`.
+pub fn verify_quarantine_order_pqc_any_trusted(
+    order: &NetworkQuarantineOrder,
+    trusted_keys: &[PqcVerifyingKeyMaterial],
+    pqc_policy: PqcSignaturePolicy,
+) -> Result<[u8; 32], String> {
+    ensure_protocol_version(&order.protocol_version)
+        .map_err(|err| format!("FAIL_CLOSED: {err}"))?;
+
+    if trusted_keys.is_empty() {
+        return Err(
+            "FAIL_CLOSED: trusted_pqc_quarantine_keys deve conter ao menos uma chave confiável"
+                .into(),
+        );
+    }
+
+    let (digest, preimage) = quarantine_order_preimage(order);
+    if order.canonical_digest != digest.as_slice() {
+        return Err("FAIL_CLOSED: canonical_digest divergente na NetworkQuarantineOrder".into());
+    }
+
+    let claimed_key = PqcVerifyingKeyMaterial::from_bytes(&order.signer_public_key)
+        .map_err(|err| format!("FAIL_CLOSED: signer_public_key PQC inválido: {err}"))?;
+    if !pqc_policy.allows(claimed_key.profile) {
+        return Err(format!(
+            "FAIL_CLOSED: downgrade clássico rejeitado: perfil {:?} proibido pela política {:?}",
+            claimed_key.profile, pqc_policy
+        ));
+    }
+
+    let matched = trusted_keys
+        .iter()
+        .find(|candidate| *candidate == &claimed_key)
+        .ok_or_else(|| {
+            "FAIL_CLOSED: signer_public_key da NetworkQuarantineOrder não é confiável".to_string()
+        })?;
+
+    matched
+        .verify_bytes(
+            &preimage,
+            &order.signature,
+            JULES_L10_QUARANTINE_FIPS204_CONTEXT,
+            pqc_policy,
+        )
+        .map_err(|err| {
+            format!("FAIL_CLOSED: assinatura PQC inválida na NetworkQuarantineOrder: {err}")
+        })?;
+
+    Ok(digest)
+}
 
 /// Erros fail-closed emitidos pela guarda L10 antes ou durante o despacho de sessões.
 #[derive(Debug, Error)]
@@ -39,7 +136,8 @@ pub struct L10QuarantineGuard {
     pub(crate) instance_id: String,
     pub(crate) region_id: String,
     pub(crate) signing_key: SigningKey,
-    pub(crate) trusted_quarantine_keys: Vec<VerifyingKey>,
+    pub(crate) trusted_pqc_quarantine_keys: Vec<PqcVerifyingKeyMaterial>,
+    pub(crate) pqc_policy: PqcSignaturePolicy,
     pub(crate) active_order: RwLock<Option<NetworkQuarantineOrder>>,
     pub(crate) quarantine_persist_lock: AsyncMutex<()>,
     pub(crate) audit_path: PathBuf,
@@ -92,14 +190,70 @@ impl L10QuarantineGuard {
         audit_path: PathBuf,
         audit_queue_capacity: usize,
     ) -> Result<Self, String> {
+        let trusted_pqc_keys: Vec<PqcVerifyingKeyMaterial> = trusted_quarantine_keys
+            .iter()
+            .copied()
+            .map(PqcVerifyingKeyMaterial::ed25519_legacy)
+            .collect();
+        Self::try_new_pqc_with_queue_capacity(
+            instance_id,
+            region_id,
+            signing_key,
+            trusted_pqc_keys,
+            PqcSignaturePolicy::Transitional,
+            audit_path,
+            audit_queue_capacity,
+        )
+    }
+
+    /// Cria a guarda L10 com chaves confiáveis PQC (`HybridEd25519MlDsa65`, `MlDsa65` ou legado)
+    /// e política explícita (`HybridTransitional` ou `PqcStrict`).
+    pub fn try_new_pqc(
+        instance_id: String,
+        region_id: String,
+        signing_key: SigningKey,
+        trusted_pqc_quarantine_keys: Vec<PqcVerifyingKeyMaterial>,
+        pqc_policy: PqcSignaturePolicy,
+        audit_path: PathBuf,
+    ) -> Result<Self, String> {
+        Self::try_new_pqc_with_queue_capacity(
+            instance_id,
+            region_id,
+            signing_key,
+            trusted_pqc_quarantine_keys,
+            pqc_policy,
+            audit_path,
+            DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+    }
+
+    /// Cria a guarda L10 PQC configurando explicitamente a capacidade limitada da fila de auditoria.
+    pub fn try_new_pqc_with_queue_capacity(
+        instance_id: String,
+        region_id: String,
+        signing_key: SigningKey,
+        trusted_pqc_quarantine_keys: Vec<PqcVerifyingKeyMaterial>,
+        pqc_policy: PqcSignaturePolicy,
+        audit_path: PathBuf,
+        audit_queue_capacity: usize,
+    ) -> Result<Self, String> {
         if audit_queue_capacity == 0 {
             return Err("FAIL_CLOSED: audit_queue_capacity must be at least 1".into());
         }
-        if trusted_quarantine_keys.is_empty() {
+        if trusted_pqc_quarantine_keys.is_empty() {
             return Err(
                 "FAIL_CLOSED: trusted_quarantine_keys must contain at least one verifying key"
                     .into(),
             );
+        }
+        if !trusted_pqc_quarantine_keys
+            .iter()
+            .any(|k| pqc_policy.allows(k.profile))
+        {
+            return Err(format!(
+                "FAIL_CLOSED: nenhuma chave confiável de quarentena L10 atende à política {:?}",
+                pqc_policy
+            ));
         }
         if let Some(parent) = audit_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -131,7 +285,7 @@ impl L10QuarantineGuard {
 
         let state_path = quarantine_state_path(&audit_path);
         let restored_order =
-            load_and_verify_persisted_order(&state_path, &trusted_quarantine_keys)?;
+            load_and_verify_persisted_order(&state_path, &trusted_pqc_quarantine_keys, pqc_policy)?;
         if restored_order.is_none() {
             if let Some(order_id) = last_quarantine_applied {
                 return Err(format!(
@@ -162,7 +316,8 @@ impl L10QuarantineGuard {
             instance_id,
             region_id,
             signing_key,
-            trusted_quarantine_keys,
+            trusted_pqc_quarantine_keys,
+            pqc_policy,
             active_order: RwLock::new(restored_order),
             quarantine_persist_lock: AsyncMutex::new(()),
             audit_path,
@@ -237,17 +392,30 @@ impl L10QuarantineGuard {
             let bytes = hex::decode(entry).map_err(|e| {
                 format!("FAIL_CLOSED: invalid hex in ARKHE_TRUSTED_QUARANTINE_KEYS_HEX: {e}")
             })?;
-            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-                "FAIL_CLOSED: ARKHE_TRUSTED_QUARANTINE_KEYS_HEX entries must be 32-byte Ed25519 keys"
-                    .to_string()
-            })?;
-            let vk = VerifyingKey::from_bytes(&arr).map_err(|e| {
+            let vk = PqcVerifyingKeyMaterial::from_bytes(&bytes).map_err(|e| {
                 format!(
-                    "FAIL_CLOSED: invalid Ed25519 key in ARKHE_TRUSTED_QUARANTINE_KEYS_HEX: {e}"
+                    "FAIL_CLOSED: invalid key in ARKHE_TRUSTED_QUARANTINE_KEYS_HEX (esperado Ed25519 32B ou envelope ARKPKV1): {e}"
                 )
             })?;
             trusted.push(vk);
         }
+
+        let pqc_policy = match std::env::var("ARKHE_PQC_POLICY")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .as_deref()
+        {
+            None | Some("transitional") | Some("hybrid_transitional") => {
+                PqcSignaturePolicy::Transitional
+            }
+            Some("pqc_strict") => PqcSignaturePolicy::PqcStrict,
+            Some(other) => {
+                return Err(format!(
+                    "FAIL_CLOSED: valor desconhecido em ARKHE_PQC_POLICY='{other}' (use transitional ou pqc_strict)"
+                ));
+            }
+        };
 
         let instance_id = std::env::var("ARKHE_NODE_ID")
             .ok()
@@ -260,7 +428,14 @@ impl L10QuarantineGuard {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "default".to_string());
 
-        let guard = Self::try_new(instance_id, region_id, signing_key, trusted, audit_path)?;
+        let guard = Self::try_new_pqc(
+            instance_id,
+            region_id,
+            signing_key,
+            trusted,
+            pqc_policy,
+            audit_path,
+        )?;
         Ok(Some(Arc::new(guard)))
     }
 
@@ -287,6 +462,19 @@ impl L10QuarantineGuard {
     #[must_use]
     pub fn audit_sink_healthy(&self) -> bool {
         self.audit_sink_healthy.load(Ordering::SeqCst) && !self.is_audit_sink_degraded()
+    }
+
+    /// Retorna a política PQC ativa nesta guarda de quarentena L10.
+    #[must_use]
+    pub fn pqc_policy(&self) -> PqcSignaturePolicy {
+        self.pqc_policy
+    }
+
+    /// Atualiza a política PQC aplicada à verificação de novas ordens de quarentena L10.
+    #[must_use]
+    pub fn with_pqc_policy(mut self, policy: PqcSignaturePolicy) -> Self {
+        self.pqc_policy = policy;
+        self
     }
 
     /// Configura o modo fail-strict para falhas do sink de auditoria durante recusa em quarentena.
@@ -422,9 +610,11 @@ impl L10QuarantineGuard {
         ensure_protocol_version(&order.protocol_version)
             .map_err(|err| format!("FAIL_CLOSED: {err}"))?;
 
-        let (order_digest, _signer) =
-            verify_quarantine_order_any_trusted(&order, &self.trusted_quarantine_keys)
-                .map_err(|err| format!("FAIL_CLOSED: {err}"))?;
+        let order_digest = verify_quarantine_order_pqc_any_trusted(
+            &order,
+            &self.trusted_pqc_quarantine_keys,
+            self.pqc_policy,
+        )?;
 
         let order_id = order.order_id.clone();
         let reason = order.reason.clone();
@@ -460,9 +650,11 @@ impl L10QuarantineGuard {
         ensure_protocol_version(&order.protocol_version)
             .map_err(|err| format!("FAIL_CLOSED: {err}"))?;
 
-        let (order_digest, _signer) =
-            verify_quarantine_order_any_trusted(&order, &self.trusted_quarantine_keys)
-                .map_err(|err| format!("FAIL_CLOSED: {err}"))?;
+        let order_digest = verify_quarantine_order_pqc_any_trusted(
+            &order,
+            &self.trusted_pqc_quarantine_keys,
+            self.pqc_policy,
+        )?;
 
         let order_id = order.order_id.clone();
         let reason = order.reason.clone();
@@ -1307,5 +1499,127 @@ mod tests {
             crate::L10BlockError,
             crate::l10_quarantine::L10BlockError,
         )> = std::marker::PhantomData;
+    }
+
+    #[test]
+    fn pqc_hybrid_and_mldsa65_quarantine_orders_enforce_pqc_strict_and_fail_closed() {
+        use arkhe_pqc_core::keygen_ml_dsa_65_from_seed;
+
+        let temp_root = unique_test_dir("pqc-quarantine-strict");
+        let daemon_key = SigningKey::from_bytes(&[0x51u8; 32]);
+        let legacy_ed = SigningKey::from_bytes(&[0x52u8; 32]);
+        let hybrid_ed = SigningKey::from_bytes(&[0x53u8; 32]);
+        let (_pk_h, hybrid_ml) = keygen_ml_dsa_65_from_seed(&[0x54u8; 32]);
+        let (_pk_m, pure_ml) = keygen_ml_dsa_65_from_seed(&[0x55u8; 32]);
+
+        let hybrid_key = PqcSigningKeyMaterial::hybrid(hybrid_ed, hybrid_ml);
+        let pure_ml_key = PqcSigningKeyMaterial::ml_dsa_65(pure_ml);
+
+        let trusted_pqc_keys = vec![
+            PqcVerifyingKeyMaterial::ed25519_legacy(legacy_ed.verifying_key()),
+            hybrid_key.verifying_key().unwrap(),
+            pure_ml_key.verifying_key().unwrap(),
+        ];
+
+        // 1. Sob PqcStrict, ordem híbrida (Ed25519 + ML-DSA-65) é aceita, persiste em disco e bloqueia despachos.
+        let hybrid_audit = temp_root.join("hybrid-audit.ndjson");
+        let guard = L10QuarantineGuard::try_new_pqc(
+            "jules-pqc-node".into(),
+            "sa-east-1".into(),
+            daemon_key.clone(),
+            trusted_pqc_keys.clone(),
+            PqcSignaturePolicy::PqcStrict,
+            hybrid_audit.clone(),
+        )
+        .expect("guarda L10 PQC estrita deve inicializar com chaves híbridas e ML-DSA-65");
+        assert_eq!(guard.pqc_policy(), PqcSignaturePolicy::PqcStrict);
+
+        // 2. Downgrade clássico (Ed25519Legacy puro) deve ser rejeitado fail-closed sob PqcStrict.
+        let legacy_order = signed_order(&legacy_ed, "q-legacy-downgrade", "downgrade_attempt");
+        let legacy_err = guard
+            .apply_quarantine_order(legacy_order)
+            .expect_err("ordem apenas Ed25519 deve falhar sob PqcStrict");
+        assert!(
+            legacy_err.contains("downgrade clássico rejeitado")
+                || legacy_err.contains("ClassicDowngradeRejected"),
+            "erro inesperado para downgrade clássico: {legacy_err}"
+        );
+        assert!(
+            !guard.is_quarantined(),
+            "ordem clássica rejeitada não pode ativar quarentena"
+        );
+
+        // 3. Assinatura híbrida parcial/adulterada (metade Ed25519 ou metade ML-DSA-65 corrompida) deve falhar fechado.
+        let mut hybrid_order = signed_order(&legacy_ed, "q-pqc-hybrid-001", "pqc_breach");
+        sign_quarantine_order_pqc(&mut hybrid_order, &hybrid_key)
+            .expect("assinatura híbrida deve suceder");
+
+        let mut tampered_ed = hybrid_order.clone();
+        // Corrompe byte na região da assinatura Ed25519 dentro do envelope ARKPQC1.
+        tampered_ed.signature[12] ^= 0xFF;
+        assert!(
+            guard.apply_quarantine_order(tampered_ed).is_err(),
+            "assinatura híbrida com metade Ed25519 corrompida deve falhar fechado"
+        );
+
+        let mut tampered_ml = hybrid_order.clone();
+        // Corrompe byte no final da assinatura ML-DSA-65 dentro do envelope ARKPQC1.
+        let last_idx = tampered_ml.signature.len() - 1;
+        tampered_ml.signature[last_idx] ^= 0xFF;
+        assert!(
+            guard.apply_quarantine_order(tampered_ml).is_err(),
+            "assinatura híbrida com metade ML-DSA-65 corrompida deve falhar fechado"
+        );
+
+        // 4. Ordem híbrida íntegra é aceita, persiste em disco e bloqueia despachos fail-closed.
+        let ack = guard
+            .apply_quarantine_order(hybrid_order)
+            .expect("ordem híbrida íntegra deve ativar quarentena L10");
+        assert_eq!(ack.order_id, "q-pqc-hybrid-001");
+        assert!(guard.is_quarantined());
+        assert!(matches!(
+            guard.check_dispatch_allowed("run_session", "corr-pqc-1", b"digest-1"),
+            Err(L10BlockError::NetworkQuarantined { ref order_id, .. })
+                if order_id == "q-pqc-hybrid-001"
+        ));
+        drop(guard);
+
+        // Recarrega do disco sob PqcStrict e garante que a quarentena híbrida permanece ativa.
+        let reloaded = L10QuarantineGuard::try_new_pqc(
+            "jules-pqc-node".into(),
+            "sa-east-1".into(),
+            daemon_key.clone(),
+            trusted_pqc_keys.clone(),
+            PqcSignaturePolicy::PqcStrict,
+            hybrid_audit,
+        )
+        .expect("recarregamento de quarentena híbrida persistida deve suceder sob PqcStrict");
+        assert!(reloaded.is_quarantined());
+        assert_eq!(
+            reloaded.active_order().unwrap().order_id,
+            "q-pqc-hybrid-001"
+        );
+
+        // 5. Ordem ML-DSA-65 puro também funciona sob PqcStrict.
+        let mldsa_audit = temp_root.join("mldsa-audit.ndjson");
+        let guard_ml = L10QuarantineGuard::try_new_pqc(
+            "jules-pqc-node-ml".into(),
+            "sa-east-1".into(),
+            daemon_key,
+            trusted_pqc_keys,
+            PqcSignaturePolicy::PqcStrict,
+            mldsa_audit,
+        )
+        .expect("guarda L10 PQC estrita deve inicializar para ML-DSA-65");
+        let mut ml_order = signed_order(&legacy_ed, "q-pqc-mldsa65-001", "pqc_mldsa65_breach");
+        sign_quarantine_order_pqc(&mut ml_order, &pure_ml_key)
+            .expect("assinatura ML-DSA-65 deve suceder");
+        let ack_ml = guard_ml
+            .apply_quarantine_order(ml_order)
+            .expect("ordem ML-DSA-65 íntegra deve ativar quarentena L10");
+        assert_eq!(ack_ml.order_id, "q-pqc-mldsa65-001");
+        assert!(guard_ml.is_quarantined());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

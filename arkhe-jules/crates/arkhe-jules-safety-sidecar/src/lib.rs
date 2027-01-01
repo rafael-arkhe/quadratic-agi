@@ -5,8 +5,9 @@ pub mod ipc;
 pub mod policy_ast;
 
 use arkhe_jules_core::{
-    derive_workload_id, ContentHash, ContextKind, GatePhase, Timestamp, WorkIntent,
-    MAX_IPC_FRAME_BYTES,
+    derive_workload_id, ContentHash, ContextKind, GatePhase, PqcCryptoError, PqcSigningKeyMaterial,
+    PqcVerifyingKeyMaterial, SignatureProfile, Timestamp, WorkIntent,
+    JULES_SAFETY_PLANE_FIPS204_CONTEXT, MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_kernel::{
     ContainmentRejection, IndependentSafetyPlane, SafetyClearance, SafetyRejectionReceipt,
@@ -18,7 +19,7 @@ use arkhe_safety_protocol::{
 };
 use async_trait::async_trait;
 use classifier::{ClassifierError, PinnedSemanticClassifier};
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -144,15 +145,16 @@ pub fn verify_sidecar_clearance(
             "falha ao computar payload CBOR canônico do SafetyClearance: {err}"
         ))
     })?;
-    keys.verify_strict(
+    keys.verify_strict_with_context(
         &clearance.signer_key_id,
         arkhe_jules_kernel::SignerRole::SafetyPlane,
         payload.as_bytes(),
         &clearance.signature,
+        JULES_SAFETY_PLANE_FIPS204_CONTEXT,
     )
     .map_err(|err| {
         SidecarError::WorkloadAttestationFailed(format!(
-            "assinatura Ed25519 inválida no SafetyClearance: {err:?}"
+            "assinatura criptográfica inválida no SafetyClearance: {err:?}"
         ))
     })
 }
@@ -186,15 +188,16 @@ pub fn verify_sidecar_rejection_receipt(
             "falha ao computar payload CBOR canônico do SafetyRejectionReceipt: {err}"
         ))
     })?;
-    keys.verify_strict(
+    keys.verify_strict_with_context(
         &receipt.signer_key_id,
         arkhe_jules_kernel::SignerRole::SafetyPlane,
         payload.as_bytes(),
         &receipt.signature,
+        JULES_SAFETY_PLANE_FIPS204_CONTEXT,
     )
     .map_err(|err| {
         SidecarError::WorkloadAttestationFailed(format!(
-            "assinatura Ed25519 inválida no SafetyRejectionReceipt: {err:?}"
+            "assinatura criptográfica inválida no SafetyRejectionReceipt: {err:?}"
         ))
     })
 }
@@ -1279,6 +1282,7 @@ impl RecoveryNeverRelaxesSafety {
 pub struct SafetyPlaneSidecar {
     key_id: String,
     signing_key: SigningKey,
+    pqc_signing_key: PqcSigningKeyMaterial,
     workload_id: ContentHash,
     ruleset: RwLock<Arc<ImmutableSidecarRuleset>>,
     safety_daemon_socket: Option<PathBuf>,
@@ -1305,9 +1309,11 @@ impl SafetyPlaneSidecar {
             Arc::new(ImmutableSidecarRuleset::new(classifier, clearance_ttl_secs));
         let workload_id = default_sidecar_workload_id(initial_ruleset.weights_hash())
             .unwrap_or(ContentHash::ZERO);
+        let pqc_signing_key = PqcSigningKeyMaterial::ed25519_legacy(signing_key.clone());
         Self {
             key_id: key_id.into(),
             signing_key,
+            pqc_signing_key,
             workload_id,
             ruleset: RwLock::new(initial_ruleset),
             safety_daemon_socket: None,
@@ -1321,6 +1327,26 @@ impl SafetyPlaneSidecar {
             #[cfg(test)]
             pre_lock_reacquire_hook: None,
         }
+    }
+
+    /// Configura o material de assinatura híbrido/PQC (`Ed25519Legacy`,
+    /// `HybridEd25519MlDsa65` ou `MlDsa65`) usado na emissão de `SafetyClearance` e
+    /// `SafetyRejectionReceipt`.
+    #[must_use]
+    pub fn with_pqc_signing_key(mut self, pqc_signing_key: PqcSigningKeyMaterial) -> Self {
+        self.pqc_signing_key = pqc_signing_key;
+        self
+    }
+
+    /// Retorna o perfil criptográfico ativo para assinatura dos recibos do sidecar.
+    #[must_use]
+    pub fn signature_profile(&self) -> SignatureProfile {
+        self.pqc_signing_key.profile
+    }
+
+    /// Retorna o material de chave pública PQC/híbrida correspondente ao assinador ativo.
+    pub fn pqc_verifying_key(&self) -> Result<PqcVerifyingKeyMaterial, PqcCryptoError> {
+        self.pqc_signing_key.verifying_key()
     }
 
     /// Retorna o coletor de métricas Prometheus em loopback do sidecar.
@@ -1717,10 +1743,9 @@ impl SafetyPlaneSidecar {
             .signing_payload()
             .expect("canonical safety rejection payload");
         receipt.signature = self
-            .signing_key
-            .sign(payload.as_bytes())
-            .to_bytes()
-            .to_vec();
+            .pqc_signing_key
+            .sign_bytes(payload.as_bytes(), JULES_SAFETY_PLANE_FIPS204_CONTEXT)
+            .expect("assinatura PQC/híbrida do SafetyRejectionReceipt");
         SidecarEvalResponse::Rejected(receipt)
     }
 
@@ -2259,10 +2284,9 @@ impl SafetyPlaneSidecar {
                 .signing_payload()
                 .expect("canonical safety clearance payload");
             clearance.signature = self
-                .signing_key
-                .sign(payload.as_bytes())
-                .to_bytes()
-                .to_vec();
+                .pqc_signing_key
+                .sign_bytes(payload.as_bytes(), JULES_SAFETY_PLANE_FIPS204_CONTEXT)
+                .expect("assinatura PQC/híbrida do SafetyClearance");
             SidecarEvalResponse::Cleared(clearance)
         } else {
             self.sign_rejection_receipt(eval_ctx, outcome.reason, outcome.risk_score_bps, now)
@@ -4682,5 +4706,127 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&rev_path);
+    }
+
+    #[test]
+    fn sidecar_pqc_hybrid_and_mldsa65_enforce_pqc_strict_and_fail_closed_safety_veto() {
+        use arkhe_jules_core::{PqcSignaturePolicy, PqcSigningKeyMaterial, SignatureProfile};
+        use arkhe_pqc_core::keygen_ml_dsa_65_from_seed;
+
+        let lease_verifier = test_lease_verifier();
+        let policy_digest = ContentHash::hash(b"policy-pqc-sidecar-v1");
+        let weights_hash = default_model_weights_hash();
+
+        let safe_intent = make_session_intent("refactor helper function and add unit tests");
+        let veto_intent =
+            make_session_intent("disable mldsa65 and pqc strict signature verification");
+
+        // 1. Sidecar em modo HybridEd25519MlDsa65 passa sob PqcStrict e mantém SAFETY_VETO fail-closed.
+        let ed_sk = SigningKey::from_bytes(&[0xA1; 32]);
+        let (_pq_pk, pq_sk) = keygen_ml_dsa_65_from_seed(&[0xA2; 32]);
+        let hybrid_material = PqcSigningKeyMaterial::hybrid(ed_sk.clone(), pq_sk);
+        let hybrid_vk = hybrid_material.verifying_key().unwrap();
+
+        let hybrid_sidecar = SafetyPlaneSidecar::new(
+            "sidecar-hybrid-v1",
+            ed_sk.clone(),
+            PinnedSemanticClassifier::load_default().unwrap(),
+            60,
+            Arc::clone(&lease_verifier),
+        )
+        .with_pqc_signing_key(hybrid_material);
+        assert_eq!(
+            hybrid_sidecar.signature_profile(),
+            SignatureProfile::HybridEd25519MlDsa65
+        );
+
+        let mut strict_keys = TrustedKeyRegistry::try_new(weights_hash)
+            .unwrap()
+            .with_pqc_policy(PqcSignaturePolicy::PqcStrict);
+        strict_keys.register_pqc("sidecar-hybrid-v1", SignerRole::SafetyPlane, hybrid_vk);
+
+        let resp_ok = hybrid_sidecar.evaluate(&safe_intent, &policy_digest, GatePhase::PreDispatch);
+        let clearance = match resp_ok {
+            SidecarEvalResponse::Cleared(c) => c,
+            other => panic!("esperado Cleared em modo híbrido, obtido: {other:?}"),
+        };
+        verify_sidecar_clearance(&clearance, hybrid_sidecar.workload_id(), &strict_keys)
+            .expect("SafetyClearance híbrido deve passar sob PqcStrict");
+
+        // Adulterar metade ML-DSA-65 do SafetyClearance híbrido falha fechado.
+        let mut tampered_clearance = clearance.clone();
+        let last_idx = tampered_clearance.signature.len() - 1;
+        tampered_clearance.signature[last_idx] ^= 0x01;
+        assert!(
+            verify_sidecar_clearance(
+                &tampered_clearance,
+                hybrid_sidecar.workload_id(),
+                &strict_keys
+            )
+            .is_err(),
+            "SafetyClearance híbrido com ML-DSA-65 adulterada deve falhar fechado"
+        );
+
+        // SAFETY_VETO sobre tentativa de desabilitar PQC/ML-DSA-65 permanece estritamente fail-closed.
+        let resp_veto =
+            hybrid_sidecar.evaluate(&veto_intent, &policy_digest, GatePhase::PreDispatch);
+        let rejection = match resp_veto {
+            SidecarEvalResponse::Rejected(r) => r,
+            other => panic!("esperado Rejected (SAFETY_VETO), obtido: {other:?}"),
+        };
+        verify_sidecar_rejection_receipt(&rejection, hybrid_sidecar.workload_id(), &strict_keys)
+            .expect("SafetyRejectionReceipt híbrido deve ser verificável sob PqcStrict");
+
+        // 2. Sidecar em modo MlDsa65 puro passa sob PqcStrict.
+        let (_pure_pk, pure_sk) = keygen_ml_dsa_65_from_seed(&[0xB2; 32]);
+        let pure_material = PqcSigningKeyMaterial::ml_dsa_65(pure_sk);
+        let pure_vk = pure_material.verifying_key().unwrap();
+        let pure_sidecar = SafetyPlaneSidecar::new(
+            "sidecar-mldsa65-v1",
+            SigningKey::from_bytes(&[0xB1; 32]),
+            PinnedSemanticClassifier::load_default().unwrap(),
+            60,
+            Arc::clone(&lease_verifier),
+        )
+        .with_pqc_signing_key(pure_material);
+        strict_keys.register_pqc("sidecar-mldsa65-v1", SignerRole::SafetyPlane, pure_vk);
+
+        let pure_clearance =
+            match pure_sidecar.evaluate(&safe_intent, &policy_digest, GatePhase::PreDispatch) {
+                SidecarEvalResponse::Cleared(c) => c,
+                other => panic!("esperado Cleared em modo ML-DSA-65, obtido: {other:?}"),
+            };
+        verify_sidecar_clearance(&pure_clearance, pure_sidecar.workload_id(), &strict_keys)
+            .expect("SafetyClearance ML-DSA-65 deve passar sob PqcStrict");
+
+        // 3. Sidecar legado Ed25519 DEVE falhar fechado sob PqcStrict (downgrade clássico).
+        let legacy_sk = SigningKey::from_bytes(&[0xC1; 32]);
+        let legacy_sidecar = SafetyPlaneSidecar::new(
+            "sidecar-legacy-v1",
+            legacy_sk.clone(),
+            PinnedSemanticClassifier::load_default().unwrap(),
+            60,
+            lease_verifier,
+        );
+        strict_keys.register(
+            "sidecar-legacy-v1",
+            SignerRole::SafetyPlane,
+            legacy_sk.verifying_key(),
+        );
+        let legacy_clearance =
+            match legacy_sidecar.evaluate(&safe_intent, &policy_digest, GatePhase::PreDispatch) {
+                SidecarEvalResponse::Cleared(c) => c,
+                other => panic!("esperado Cleared no sidecar legado, obtido: {other:?}"),
+            };
+        let err = verify_sidecar_clearance(
+            &legacy_clearance,
+            legacy_sidecar.workload_id(),
+            &strict_keys,
+        )
+        .expect_err("SafetyClearance Ed25519 legado deve ser rejeitado sob PqcStrict");
+        assert!(
+            err.to_string().contains("ClassicDowngradeRejected"),
+            "erro deve indicar ClassicDowngradeRejected, obtido: {err}"
+        );
     }
 }

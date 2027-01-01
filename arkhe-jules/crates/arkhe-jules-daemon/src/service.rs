@@ -561,7 +561,7 @@ impl DaemonService {
                 module_id: JULES_MODULE_ID.to_string(),
             });
         }
-        if worker_entry.verifying_key != kms_vk {
+        if worker_entry.verifying_key != Some(kms_vk) {
             return Err(DaemonInitError::WorkerKeyMismatch {
                 module_id: JULES_MODULE_ID.to_string(),
             });
@@ -899,7 +899,7 @@ impl DaemonService {
                 key_id: signer_key_id.to_string(),
             });
         }
-        if &entry.verifying_key != verifying_key {
+        if entry.verifying_key.as_ref() != Some(verifying_key) {
             return Err(DaemonInitError::VerifierKeyMismatch {
                 key_id: signer_key_id.to_string(),
             });

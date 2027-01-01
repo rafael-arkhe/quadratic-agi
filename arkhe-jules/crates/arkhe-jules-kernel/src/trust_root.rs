@@ -1,8 +1,10 @@
 use crate::evidence::{KeyVerificationError, SignerRole, TrustedKeyRegistry};
 use arkhe_jules_core::{
-    cbor, parse_strict_json_str, ContentHash, Timestamp, WorkerExecutionRecord,
+    cbor, parse_strict_json_str, ContentHash, PqcCryptoError, PqcSignaturePolicy,
+    PqcSigningKeyMaterial, PqcVerifyingKeyMaterial, SignatureProfile, Timestamp,
+    WorkerExecutionRecord, JULES_TRUST_ROOT_FIPS204_CONTEXT,
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use thiserror::Error;
@@ -74,6 +76,17 @@ pub enum TrustRootError {
     InvalidVerifyingKey { key_id: String },
     #[error("trust root manifest signature verification failed")]
     InvalidManifestSignature,
+    #[error("downgrade clássico rejeitado no trust root ({field}) sob política pqc_strict (perfil {profile:?})")]
+    ClassicDowngradeRejected {
+        field: String,
+        profile: SignatureProfile,
+    },
+    #[error(
+        "assinatura híbrida parcial rejeitada no trust root (Ed25519 e ML-DSA-65 são obrigatórias)"
+    )]
+    PartialHybridSignature,
+    #[error("contexto FIPS 204 vazio ou inválido no trust root")]
+    EmptyFips204Context,
     #[error("trust root manifest must register at least one SafetyPlane key")]
     MissingSafetyPlaneKey,
     #[error("trust root manifest must pin a non-zero pinned_model_weights_hash")]
@@ -110,21 +123,11 @@ pub enum OfflineAuditError {
     },
 }
 
-fn decode_fixed_hex<const N: usize>(input: &str, field: &str) -> Result<[u8; N], TrustRootError> {
-    let bytes = hex::decode(input).map_err(|e| TrustRootError::InvalidHex {
+fn decode_hex_bytes(input: &str, field: &str) -> Result<Vec<u8>, TrustRootError> {
+    hex::decode(input).map_err(|e| TrustRootError::InvalidHex {
         field: field.to_string(),
         reason: e.to_string(),
-    })?;
-    if bytes.len() != N {
-        return Err(TrustRootError::InvalidLength {
-            field: field.to_string(),
-            expected: N,
-            actual: bytes.len(),
-        });
-    }
-    let mut arr = [0u8; N];
-    arr.copy_from_slice(&bytes);
-    Ok(arr)
+    })
 }
 
 impl TrustRootManifest {
@@ -169,21 +172,14 @@ impl TrustRootManifest {
         pinned_model_weights_hash: ContentHash,
         root_signing_key: &SigningKey,
     ) -> Result<Self, TrustRootError> {
-        if pinned_model_weights_hash == ContentHash::ZERO {
-            return Err(TrustRootError::ZeroPinnedModelWeightsHash);
-        }
-        let mut manifest = Self {
+        Self::sign_pqc(
             version,
             issued_at,
             keys,
             pinned_model_weights_hash,
-            pinned_workload_id: None,
-            signature_hex: String::new(),
-        };
-        let digest = manifest.digest()?;
-        let sig = root_signing_key.sign(digest.as_bytes());
-        manifest.signature_hex = hex::encode(sig.to_bytes());
-        Ok(manifest)
+            None,
+            &PqcSigningKeyMaterial::ed25519_legacy(root_signing_key.clone()),
+        )
     }
 
     /// Cria e assina um novo `TrustRootManifest` fixando `pinned_model_weights_hash` e
@@ -196,10 +192,30 @@ impl TrustRootManifest {
         pinned_workload_id: ContentHash,
         root_signing_key: &SigningKey,
     ) -> Result<Self, TrustRootError> {
+        Self::sign_with_workload_id_pqc(
+            version,
+            issued_at,
+            keys,
+            pinned_model_weights_hash,
+            pinned_workload_id,
+            &PqcSigningKeyMaterial::ed25519_legacy(root_signing_key.clone()),
+        )
+    }
+
+    /// Cria e assina um novo `TrustRootManifest` utilizando o perfil criptográfico PQC/híbrido
+    /// (`Ed25519Legacy`, `HybridEd25519MlDsa65` ou `MlDsa65`) com contexto FIPS 204 não vazio.
+    pub fn sign_pqc(
+        version: u64,
+        issued_at: Timestamp,
+        keys: Vec<TrustRootKeyEntry>,
+        pinned_model_weights_hash: ContentHash,
+        pinned_workload_id: Option<ContentHash>,
+        root_signing_key: &PqcSigningKeyMaterial,
+    ) -> Result<Self, TrustRootError> {
         if pinned_model_weights_hash == ContentHash::ZERO {
             return Err(TrustRootError::ZeroPinnedModelWeightsHash);
         }
-        if pinned_workload_id == ContentHash::ZERO {
+        if pinned_workload_id == Some(ContentHash::ZERO) {
             return Err(TrustRootError::ZeroPinnedWorkloadId);
         }
         let mut manifest = Self {
@@ -207,13 +223,40 @@ impl TrustRootManifest {
             issued_at,
             keys,
             pinned_model_weights_hash,
-            pinned_workload_id: Some(pinned_workload_id),
+            pinned_workload_id,
             signature_hex: String::new(),
         };
         let digest = manifest.digest()?;
-        let sig = root_signing_key.sign(digest.as_bytes());
-        manifest.signature_hex = hex::encode(sig.to_bytes());
+        let sig_bytes = root_signing_key
+            .sign_bytes(digest.as_bytes(), JULES_TRUST_ROOT_FIPS204_CONTEXT)
+            .map_err(|err| match err {
+                PqcCryptoError::EmptyFips204Context => TrustRootError::EmptyFips204Context,
+                _ => TrustRootError::InvalidManifestSignature,
+            })?;
+        manifest.signature_hex = hex::encode(sig_bytes);
         Ok(manifest)
+    }
+
+    /// Cria e assina um `TrustRootManifest` com `pinned_workload_id` obrigatório e perfil PQC/híbrido.
+    pub fn sign_with_workload_id_pqc(
+        version: u64,
+        issued_at: Timestamp,
+        keys: Vec<TrustRootKeyEntry>,
+        pinned_model_weights_hash: ContentHash,
+        pinned_workload_id: ContentHash,
+        root_signing_key: &PqcSigningKeyMaterial,
+    ) -> Result<Self, TrustRootError> {
+        if pinned_workload_id == ContentHash::ZERO {
+            return Err(TrustRootError::ZeroPinnedWorkloadId);
+        }
+        Self::sign_pqc(
+            version,
+            issued_at,
+            keys,
+            pinned_model_weights_hash,
+            Some(pinned_workload_id),
+            root_signing_key,
+        )
     }
 
     /// Retorna o `pinned_workload_id` não-nulo do manifesto ou falha fechado.
@@ -238,6 +281,22 @@ impl TrustRootManifest {
         &self,
         pinned_root_key: &VerifyingKey,
     ) -> Result<(TrustedKeyRegistry, ContentHash), TrustRootError> {
+        self.verify_and_build_registry_pqc(
+            &PqcVerifyingKeyMaterial::ed25519_legacy(*pinned_root_key),
+            PqcSignaturePolicy::Transitional,
+        )
+    }
+
+    /// Verifica a assinatura do manifesto (suportando `Ed25519Legacy`, `HybridEd25519MlDsa65`
+    /// e `MlDsa65`) sob `policy` e constrói um [`TrustedKeyRegistry`] configurado com `policy`.
+    ///
+    /// Sob [`PqcSignaturePolicy::PqcStrict`], tanto a assinatura do manifesto quanto todas as
+    /// chaves listadas em `self.keys` rejeitam `Ed25519Legacy` em modo fail-closed.
+    pub fn verify_and_build_registry_pqc(
+        &self,
+        pinned_root_key: &PqcVerifyingKeyMaterial,
+        policy: PqcSignaturePolicy,
+    ) -> Result<(TrustedKeyRegistry, ContentHash), TrustRootError> {
         if self.version == 0 {
             return Err(TrustRootError::InvalidVersion);
         }
@@ -252,15 +311,41 @@ impl TrustRootManifest {
         }
 
         let digest = self.digest()?;
-        let sig_bytes = decode_fixed_hex::<64>(&self.signature_hex, "signature_hex")?;
-        let signature = Signature::from_bytes(&sig_bytes);
+        let sig_bytes = decode_hex_bytes(&self.signature_hex, "signature_hex")?;
         pinned_root_key
-            .verify_strict(digest.as_bytes(), &signature)
-            .map_err(|_| TrustRootError::InvalidManifestSignature)?;
+            .verify_bytes(
+                digest.as_bytes(),
+                &sig_bytes,
+                JULES_TRUST_ROOT_FIPS204_CONTEXT,
+                policy,
+            )
+            .map_err(|err| match err {
+                PqcCryptoError::ClassicDowngradeRejected { profile } => {
+                    TrustRootError::ClassicDowngradeRejected {
+                        field: "signature_hex".to_string(),
+                        profile,
+                    }
+                }
+                PqcCryptoError::EmptyFips204Context => TrustRootError::EmptyFips204Context,
+                PqcCryptoError::MissingEd25519Signature
+                | PqcCryptoError::MissingMlDsa65Signature => TrustRootError::PartialHybridSignature,
+                PqcCryptoError::InvalidWireEncoding(_)
+                    if pinned_root_key.profile == SignatureProfile::Ed25519Legacy
+                        && sig_bytes.len() != 64 =>
+                {
+                    TrustRootError::InvalidLength {
+                        field: "signature_hex".to_string(),
+                        expected: 64,
+                        actual: sig_bytes.len(),
+                    }
+                }
+                _ => TrustRootError::InvalidManifestSignature,
+            })?;
 
         let mut seen = HashSet::with_capacity(self.keys.len());
         let mut registry = TrustedKeyRegistry::try_new(self.pinned_model_weights_hash)
-            .map_err(|_| TrustRootError::ZeroPinnedModelWeightsHash)?;
+            .map_err(|_| TrustRootError::ZeroPinnedModelWeightsHash)?
+            .with_pqc_policy(policy);
         if let Some(workload_id) = self.pinned_workload_id {
             registry
                 .set_pinned_workload_id(workload_id)
@@ -272,13 +357,27 @@ impl TrustRootManifest {
                     key_id: entry.key_id.clone(),
                 });
             }
-            let vk_bytes = decode_fixed_hex::<32>(&entry.verifying_key_hex, "verifying_key_hex")?;
-            let vk = VerifyingKey::from_bytes(&vk_bytes).map_err(|_| {
-                TrustRootError::InvalidVerifyingKey {
-                    key_id: entry.key_id.clone(),
-                }
-            })?;
-            registry.register(entry.key_id.clone(), entry.role, vk);
+            let vk_bytes = decode_hex_bytes(&entry.verifying_key_hex, "verifying_key_hex")?;
+            let key_material =
+                PqcVerifyingKeyMaterial::from_bytes(&vk_bytes).map_err(|err| match err {
+                    PqcCryptoError::InvalidWireEncoding(_) if vk_bytes.len() != 32 => {
+                        TrustRootError::InvalidLength {
+                            field: "verifying_key_hex".to_string(),
+                            expected: 32,
+                            actual: vk_bytes.len(),
+                        }
+                    }
+                    _ => TrustRootError::InvalidVerifyingKey {
+                        key_id: entry.key_id.clone(),
+                    },
+                })?;
+            if !policy.allows(key_material.profile) {
+                return Err(TrustRootError::ClassicDowngradeRejected {
+                    field: format!("keys[{}].verifying_key_hex", entry.key_id),
+                    profile: key_material.profile,
+                });
+            }
+            registry.register_pqc(entry.key_id.clone(), entry.role, key_material);
         }
 
         if !registry.has_role(SignerRole::SafetyPlane) {
@@ -504,6 +603,152 @@ mod tests {
         assert!(
             matches!(&err_dup_nested, TrustRootError::Json(msg) if msg.contains("duplicada")),
             "esperado TrustRootError::Json por chave duplicada aninhada, obtido: {err_dup_nested:?}"
+        );
+    }
+
+    #[test]
+    fn trust_root_supports_hybrid_and_mldsa65_and_rejects_classic_downgrade_under_pqc_strict() {
+        use arkhe_pqc_core::keygen_ml_dsa_65_from_seed;
+
+        let weights_hash = ContentHash::hash(b"semantic-safety-weights-pqc");
+        let workload_id = ContentHash::hash(b"sidecar-workload-id-pqc");
+
+        // Chaves híbridas (Ed25519 + ML-DSA-65).
+        let (_root_pq_pk, root_pq_sk) = keygen_ml_dsa_65_from_seed(&[0x61; 32]);
+        let root_hybrid_sk =
+            PqcSigningKeyMaterial::hybrid(SigningKey::from_bytes(&[0x60; 32]), root_pq_sk);
+        let root_hybrid_vk = root_hybrid_sk.verifying_key().unwrap();
+
+        let (_sp_pq_pk, sp_pq_sk) = keygen_ml_dsa_65_from_seed(&[0x63; 32]);
+        let sp_hybrid_sk =
+            PqcSigningKeyMaterial::hybrid(SigningKey::from_bytes(&[0x62; 32]), sp_pq_sk);
+        let sp_hybrid_vk = sp_hybrid_sk.verifying_key().unwrap();
+
+        let hybrid_manifest = TrustRootManifest::sign_with_workload_id_pqc(
+            1,
+            Timestamp::from_secs(1_800_000_000),
+            vec![TrustRootKeyEntry {
+                key_id: "safety-plane-hybrid-v1".into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: sp_hybrid_vk.to_hex().unwrap(),
+                kms_key_version: None,
+            }],
+            weights_hash,
+            workload_id,
+            &root_hybrid_sk,
+        )
+        .expect("deve assinar manifesto híbrido");
+
+        let (hybrid_registry, _digest) = hybrid_manifest
+            .verify_and_build_registry_pqc(&root_hybrid_vk, PqcSignaturePolicy::PqcStrict)
+            .expect("manifesto híbrido deve passar sob PqcStrict");
+        assert_eq!(hybrid_registry.pqc_policy(), PqcSignaturePolicy::PqcStrict);
+
+        // Adulterar assinatura híbrida (metade Ed25519) falha fechado.
+        let mut tampered_ed = hybrid_manifest.clone();
+        let mut sig_bytes = hex::decode(&tampered_ed.signature_hex).unwrap();
+        sig_bytes[8] ^= 0xFF;
+        tampered_ed.signature_hex = hex::encode(sig_bytes);
+        assert_eq!(
+            tampered_ed
+                .verify_and_build_registry_pqc(&root_hybrid_vk, PqcSignaturePolicy::PqcStrict)
+                .unwrap_err(),
+            TrustRootError::InvalidManifestSignature
+        );
+
+        // Adulterar assinatura híbrida (metade ML-DSA-65) falha fechado.
+        let mut tampered_pq = hybrid_manifest.clone();
+        let mut sig_bytes = hex::decode(&tampered_pq.signature_hex).unwrap();
+        let last = sig_bytes.len() - 1;
+        sig_bytes[last] ^= 0xFF;
+        tampered_pq.signature_hex = hex::encode(sig_bytes);
+        assert_eq!(
+            tampered_pq
+                .verify_and_build_registry_pqc(&root_hybrid_vk, PqcSignaturePolicy::PqcStrict)
+                .unwrap_err(),
+            TrustRootError::InvalidManifestSignature
+        );
+
+        // Manifesto ML-DSA-65 puro passa sob PqcStrict.
+        let (_root_pure_pk, root_pure_sk) = keygen_ml_dsa_65_from_seed(&[0x70; 32]);
+        let root_mldsa_sk = PqcSigningKeyMaterial::ml_dsa_65(root_pure_sk);
+        let root_mldsa_vk = root_mldsa_sk.verifying_key().unwrap();
+        let (_sp_pure_pk, sp_pure_sk) = keygen_ml_dsa_65_from_seed(&[0x71; 32]);
+        let sp_mldsa_vk = PqcSigningKeyMaterial::ml_dsa_65(sp_pure_sk)
+            .verifying_key()
+            .unwrap();
+
+        let pure_manifest = TrustRootManifest::sign_with_workload_id_pqc(
+            2,
+            Timestamp::from_secs(1_800_000_001),
+            vec![TrustRootKeyEntry {
+                key_id: "safety-plane-mldsa65-v1".into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: sp_mldsa_vk.to_hex().unwrap(),
+                kms_key_version: None,
+            }],
+            weights_hash,
+            workload_id,
+            &root_mldsa_sk,
+        )
+        .expect("deve assinar manifesto ML-DSA-65");
+        assert!(pure_manifest
+            .verify_and_build_registry_pqc(&root_mldsa_vk, PqcSignaturePolicy::PqcStrict)
+            .is_ok());
+
+        // Manifesto legado Ed25519 DEVE falhar fechado sob PqcStrict (downgrade clássico).
+        let legacy_root = SigningKey::from_bytes(&[0x80; 32]);
+        let legacy_sp = SigningKey::from_bytes(&[0x81; 32]);
+        let legacy_manifest = TrustRootManifest::sign_with_workload_id(
+            1,
+            Timestamp::from_secs(1_800_000_002),
+            vec![TrustRootKeyEntry {
+                key_id: "safety-plane-legacy".into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: hex::encode(legacy_sp.verifying_key().as_bytes()),
+                kms_key_version: None,
+            }],
+            weights_hash,
+            workload_id,
+            &legacy_root,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_manifest
+                .verify_and_build_registry_pqc(
+                    &PqcVerifyingKeyMaterial::ed25519_legacy(legacy_root.verifying_key()),
+                    PqcSignaturePolicy::PqcStrict,
+                )
+                .unwrap_err(),
+            TrustRootError::ClassicDowngradeRejected {
+                field: "signature_hex".to_string(),
+                profile: SignatureProfile::Ed25519Legacy,
+            }
+        );
+
+        // Manifesto assinado em ML-DSA-65 contendo chave legada Ed25519 DEVE falhar fechado sob PqcStrict.
+        let mixed_downgrade_manifest = TrustRootManifest::sign_with_workload_id_pqc(
+            3,
+            Timestamp::from_secs(1_800_000_003),
+            vec![TrustRootKeyEntry {
+                key_id: "safety-plane-legacy".into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: hex::encode(legacy_sp.verifying_key().as_bytes()),
+                kms_key_version: None,
+            }],
+            weights_hash,
+            workload_id,
+            &root_mldsa_sk,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed_downgrade_manifest
+                .verify_and_build_registry_pqc(&root_mldsa_vk, PqcSignaturePolicy::PqcStrict)
+                .unwrap_err(),
+            TrustRootError::ClassicDowngradeRejected {
+                field: "keys[safety-plane-legacy].verifying_key_hex".to_string(),
+                profile: SignatureProfile::Ed25519Legacy,
+            }
         );
     }
 }

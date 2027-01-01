@@ -857,3 +857,304 @@ pub fn build_pqc_tls_server_config(
 
     Ok(config)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_pqc_core::keygen_ml_dsa_65_from_seed;
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConnection, NamedGroup, ServerConnection};
+
+    fn test_hybrid_keys(seed_byte: u8) -> (PqcSigningKeyMaterial, PqcVerifyingKeyMaterial) {
+        let ed_sk = SigningKey::from_bytes(&[seed_byte; 32]);
+        let (_pq_pk, pq_sk) = keygen_ml_dsa_65_from_seed(&[seed_byte.wrapping_add(1); 32]);
+        let signer = PqcSigningKeyMaterial::hybrid(ed_sk, pq_sk);
+        let verifier = signer.verifying_key().expect("verifying key híbrida");
+        (signer, verifier)
+    }
+
+    fn test_mldsa65_keys(seed_byte: u8) -> (PqcSigningKeyMaterial, PqcVerifyingKeyMaterial) {
+        let (_pq_pk, pq_sk) = keygen_ml_dsa_65_from_seed(&[seed_byte; 32]);
+        let signer = PqcSigningKeyMaterial::ml_dsa_65(pq_sk);
+        let verifier = signer.verifying_key().expect("verifying key ML-DSA-65");
+        (signer, verifier)
+    }
+
+    #[test]
+    fn hybrid_and_mldsa65_succeed_under_pqc_strict_and_reject_classic_downgrade() {
+        let msg = b"arkhe-jules-p0-containment-payload";
+        let ctx = JULES_PQC_HYBRID_CONTEXT;
+
+        // 1. HybridEd25519MlDsa65 passa sob Transitional e PqcStrict.
+        let (hybrid_sk, hybrid_vk) = test_hybrid_keys(0x11);
+        let hybrid_sig = hybrid_sk.sign_bytes(msg, ctx).expect("assinatura híbrida");
+        assert!(hybrid_vk
+            .verify_bytes(msg, &hybrid_sig, ctx, PqcSignaturePolicy::Transitional)
+            .is_ok());
+        assert!(hybrid_vk
+            .verify_bytes(msg, &hybrid_sig, ctx, PqcSignaturePolicy::PqcStrict)
+            .is_ok());
+
+        // Roundtrip de serialização da chave pública híbrida.
+        let hybrid_vk_hex = hybrid_vk.to_hex().expect("hex chave híbrida");
+        let decoded_hybrid_vk =
+            PqcVerifyingKeyMaterial::from_hex(&hybrid_vk_hex).expect("decode chave híbrida");
+        assert_eq!(decoded_hybrid_vk, hybrid_vk);
+
+        // 2. MlDsa65 passa sob PqcStrict.
+        let (pq_sk, pq_vk) = test_mldsa65_keys(0x22);
+        let pq_sig = pq_sk.sign_bytes(msg, ctx).expect("assinatura ML-DSA-65");
+        assert!(pq_vk
+            .verify_bytes(msg, &pq_sig, ctx, PqcSignaturePolicy::PqcStrict)
+            .is_ok());
+
+        // 3. Ed25519Legacy falha fechado sob PqcStrict (downgrade clássico).
+        let legacy_sk = PqcSigningKeyMaterial::ed25519_legacy(SigningKey::from_bytes(&[0x33; 32]));
+        let legacy_vk = legacy_sk.verifying_key().expect("verifying key legada");
+        let legacy_sig = legacy_sk.sign_bytes(msg, ctx).expect("assinatura legada");
+        assert!(legacy_vk
+            .verify_bytes(msg, &legacy_sig, ctx, PqcSignaturePolicy::Transitional)
+            .is_ok());
+        assert_eq!(
+            legacy_vk.verify_bytes(msg, &legacy_sig, ctx, PqcSignaturePolicy::PqcStrict),
+            Err(PqcCryptoError::ClassicDowngradeRejected {
+                profile: SignatureProfile::Ed25519Legacy
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_empty_fips204_context_fail_closed() {
+        let msg = b"arkhe-jules-empty-context-test";
+        let (hybrid_sk, hybrid_vk) = test_hybrid_keys(0x41);
+        assert_eq!(
+            hybrid_sk.sign_bytes(msg, &[]),
+            Err(PqcCryptoError::EmptyFips204Context)
+        );
+        let valid_sig = hybrid_sk
+            .sign_bytes(msg, JULES_SAFETY_PLANE_FIPS204_CONTEXT)
+            .expect("assinatura válida");
+        assert_eq!(
+            hybrid_vk.verify_bytes(msg, &valid_sig, &[], PqcSignaturePolicy::Transitional),
+            Err(PqcCryptoError::EmptyFips204Context)
+        );
+
+        let (pq_sk, pq_vk) = test_mldsa65_keys(0x42);
+        assert_eq!(
+            pq_sk.sign_bytes(msg, &[]),
+            Err(PqcCryptoError::EmptyFips204Context)
+        );
+        let valid_pq_sig = pq_sk
+            .sign_bytes(msg, JULES_TRUST_ROOT_FIPS204_CONTEXT)
+            .expect("assinatura ML-DSA-65");
+        assert_eq!(
+            pq_vk.verify_bytes(msg, &valid_pq_sig, &[], PqcSignaturePolicy::PqcStrict),
+            Err(PqcCryptoError::EmptyFips204Context)
+        );
+    }
+
+    #[test]
+    fn rejects_partial_or_tampered_hybrid_signatures_fail_closed() {
+        let msg = b"arkhe-jules-hybrid-partial-test";
+        let ctx = JULES_SAFETY_PLANE_FIPS204_CONTEXT;
+        let (hybrid_sk, hybrid_vk) = test_hybrid_keys(0x55);
+        let valid_env = hybrid_sk
+            .sign_envelope(msg, ctx)
+            .expect("envelope híbrido válido");
+
+        // Falta assinatura ML-DSA-65 (híbrida parcial).
+        let missing_pq = PqcSignatureEnvelope {
+            profile: SignatureProfile::HybridEd25519MlDsa65,
+            ed25519_signature: valid_env.ed25519_signature.clone(),
+            ml_dsa_65_signature: None,
+        };
+        assert_eq!(
+            hybrid_vk.verify_envelope(msg, &missing_pq, ctx, PqcSignaturePolicy::Transitional),
+            Err(PqcCryptoError::MissingMlDsa65Signature)
+        );
+
+        // Falta assinatura Ed25519 (híbrida parcial).
+        let missing_ed = PqcSignatureEnvelope {
+            profile: SignatureProfile::HybridEd25519MlDsa65,
+            ed25519_signature: None,
+            ml_dsa_65_signature: valid_env.ml_dsa_65_signature.clone(),
+        };
+        assert_eq!(
+            hybrid_vk.verify_envelope(msg, &missing_ed, ctx, PqcSignaturePolicy::Transitional),
+            Err(PqcCryptoError::MissingEd25519Signature)
+        );
+
+        // Adulteração da metade Ed25519 deve falhar fechado mesmo com ML-DSA-65 íntegra.
+        let mut tampered_ed = valid_env.clone();
+        tampered_ed.ed25519_signature.as_mut().unwrap()[0] ^= 0x01;
+        assert_eq!(
+            hybrid_vk.verify_envelope(msg, &tampered_ed, ctx, PqcSignaturePolicy::PqcStrict),
+            Err(PqcCryptoError::InvalidEd25519Signature)
+        );
+
+        // Adulteração da metade ML-DSA-65 deve falhar fechado mesmo com Ed25519 íntegra.
+        let mut tampered_pq = valid_env.clone();
+        tampered_pq.ml_dsa_65_signature.as_mut().unwrap()[0] ^= 0x01;
+        assert!(matches!(
+            hybrid_vk.verify_envelope(msg, &tampered_pq, ctx, PqcSignaturePolicy::PqcStrict),
+            Err(PqcCryptoError::InvalidMlDsa65Signature(_))
+        ));
+
+        // Tentativa de downgrade para Ed25519Legacy contra chave híbrida falha fechado.
+        let downgraded = PqcSignatureEnvelope {
+            profile: SignatureProfile::Ed25519Legacy,
+            ed25519_signature: valid_env.ed25519_signature,
+            ml_dsa_65_signature: None,
+        };
+        assert_eq!(
+            hybrid_vk.verify_envelope(msg, &downgraded, ctx, PqcSignaturePolicy::Transitional),
+            Err(PqcCryptoError::ProfileMismatch {
+                expected: SignatureProfile::HybridEd25519MlDsa65,
+                actual: SignatureProfile::Ed25519Legacy,
+            })
+        );
+    }
+
+    fn complete_tls_handshake(
+        client: &mut ClientConnection,
+        server: &mut ServerConnection,
+    ) -> Result<(), rustls::Error> {
+        let mut c2s = Vec::new();
+        let mut s2c = Vec::new();
+        for _ in 0..32 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+            if client.wants_write() {
+                c2s.clear();
+                client.write_tls(&mut c2s).expect("write client tls");
+                if !c2s.is_empty() {
+                    let mut rd = &c2s[..];
+                    server.read_tls(&mut rd).expect("server read tls");
+                    server.process_new_packets()?;
+                }
+            }
+            if server.wants_write() {
+                s2c.clear();
+                server.write_tls(&mut s2c).expect("write server tls");
+                if !s2c.is_empty() {
+                    let mut rd = &s2c[..];
+                    client.read_tls(&mut rd).expect("client read tls");
+                    client.process_new_packets()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tls_pqc_mtls_negotiates_x25519mlkem768_and_strict_rejects_classical_downgrade() {
+        // Verifica ordem explícita dos grupos KX no CryptoProvider.
+        let hybrid_provider = build_pqc_tls_crypto_provider(TlsPqcProfile::HybridX25519MlKem768);
+        assert_eq!(
+            hybrid_provider.kx_groups[0].name(),
+            NamedGroup::X25519MLKEM768
+        );
+        let strict_provider =
+            build_pqc_tls_crypto_provider(TlsPqcProfile::PqcStrictX25519MlKem768Only);
+        assert_eq!(strict_provider.kx_groups.len(), 1);
+        assert_eq!(
+            strict_provider.kx_groups[0].name(),
+            NamedGroup::X25519MLKEM768
+        );
+
+        // Emite CA + certificado servidor + certificado cliente (mTLS) via rcgen.
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let ca_pem = ca_cert.pem();
+
+        let srv_params =
+            rcgen::CertificateParams::new(vec!["kms.arkhe.internal".to_string()]).unwrap();
+        let srv_key = rcgen::KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+        let srv_cert_pem = srv_cert.pem();
+        let srv_key_pem = srv_key.serialize_pem();
+
+        let cli_params =
+            rcgen::CertificateParams::new(vec!["daemon.arkhe.internal".to_string()]).unwrap();
+        let cli_key = rcgen::KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+        let cli_identity_pem = format!("{}\n{}", cli_cert.pem(), cli_key.serialize_pem());
+
+        // 1. Handshake mTLS TLS 1.3 com KEM híbrido X25519MLKEM768.
+        let client_cfg = Arc::new(
+            build_pqc_tls_client_config(
+                TlsPqcProfile::HybridX25519MlKem768,
+                Some(ca_pem.as_bytes()),
+                Some(cli_identity_pem.as_bytes()),
+            )
+            .expect("client mTLS PQC config"),
+        );
+        let server_cfg = Arc::new(
+            build_pqc_tls_server_config(
+                TlsPqcProfile::HybridX25519MlKem768,
+                srv_cert_pem.as_bytes(),
+                srv_key_pem.as_bytes(),
+                Some(ca_pem.as_bytes()),
+            )
+            .expect("server mTLS PQC config"),
+        );
+
+        let server_name = ServerName::try_from("kms.arkhe.internal").unwrap();
+        let mut client_conn = ClientConnection::new(client_cfg, server_name.clone()).unwrap();
+        let mut server_conn = ServerConnection::new(server_cfg).unwrap();
+        complete_tls_handshake(&mut client_conn, &mut server_conn)
+            .expect("handshake mTLS híbrido PQC deve concluir");
+
+        assert_eq!(
+            client_conn
+                .negotiated_key_exchange_group()
+                .expect("kx group negociado no cliente")
+                .name(),
+            NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            server_conn
+                .negotiated_key_exchange_group()
+                .expect("kx group negociado no servidor")
+                .name(),
+            NamedGroup::X25519MLKEM768
+        );
+
+        // 2. Cliente PqcStrictX25519MlKem768Only DEVE falhar fechado contra servidor clássico (somente X25519).
+        let mut classical_provider = aws_lc_rs::default_provider();
+        classical_provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+        let srv_certs = parse_pem_certs(srv_cert_pem.as_bytes()).unwrap();
+        let mut srv_key_reader = BufReader::new(srv_key_pem.as_bytes());
+        let srv_priv = rustls_pemfile::private_key(&mut srv_key_reader)
+            .unwrap()
+            .unwrap();
+        let classical_server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(classical_provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(srv_certs, srv_priv)
+                .unwrap(),
+        );
+        let strict_client_cfg = Arc::new(
+            build_pqc_tls_client_config(
+                TlsPqcProfile::PqcStrictX25519MlKem768Only,
+                Some(ca_pem.as_bytes()),
+                None,
+            )
+            .expect("strict client PQC config"),
+        );
+
+        let mut strict_client = ClientConnection::new(strict_client_cfg, server_name).unwrap();
+        let mut classical_server = ServerConnection::new(classical_server_cfg).unwrap();
+        let handshake_res = complete_tls_handshake(&mut strict_client, &mut classical_server);
+        assert!(
+            handshake_res.is_err(),
+            "cliente PqcStrictX25519MlKem768Only deve rejeitar downgrade para X25519 clássico"
+        );
+    }
+}
