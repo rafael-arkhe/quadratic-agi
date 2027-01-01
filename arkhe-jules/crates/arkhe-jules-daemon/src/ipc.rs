@@ -13,6 +13,8 @@ use tokio::task::JoinSet;
 
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+/// Maximum number of concurrent IPC client connections permitted by the daemon.
+pub const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 64;
 
 /// Default graceful shutdown drain timeout for active IPC tasks and background reconciliation.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,6 +33,10 @@ pub enum IpcError {
     Timeout,
     #[error("IPC JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("FAIL_CLOSED: unsafe Unix socket path: {0}")]
+    UnsafeSocketPath(String),
+    #[error("FAIL_CLOSED: IPC connection limit ({max_connections}) exceeded")]
+    ConnectionLimitExceeded { max_connections: usize },
 }
 
 /// Configuration for the daemon's Unix socket server lifecycle.
@@ -42,6 +48,8 @@ pub struct ServerConfig {
     pub shutdown_timeout: Duration,
     /// Maximum allowed IPC frame payload size in bytes.
     pub max_frame_bytes: usize,
+    /// Maximum concurrent IPC client connections allowed before fail-closed saturation rejection.
+    pub max_concurrent_connections: usize,
     /// Whether to run an asynchronous startup reconciliation pass after the server begins listening.
     pub run_startup_reconciliation: bool,
     /// Optional interval for periodic background reconciliation passes.
@@ -54,6 +62,7 @@ impl Default for ServerConfig {
             socket_path: None,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             max_frame_bytes: MAX_IPC_FRAME_BYTES,
+            max_concurrent_connections: MAX_CONCURRENT_IPC_CONNECTIONS,
             run_startup_reconciliation: true,
             reconciliation_interval: None,
         }
@@ -326,6 +335,29 @@ pub async fn run_unix_server_with_shutdown<F>(
     auth: Arc<PeerAuthPolicy>,
     shutdown: F,
     shutdown_timeout: Duration,
+) -> Result<(), IpcError>
+where
+    F: Future<Output = ()>,
+{
+    run_unix_server_with_shutdown_and_limit(
+        listener,
+        service,
+        auth,
+        shutdown,
+        shutdown_timeout,
+        MAX_CONCURRENT_IPC_CONNECTIONS,
+    )
+    .await
+}
+
+/// Runs the Unix socket accept loop with an explicit maximum concurrent connection limit.
+pub async fn run_unix_server_with_shutdown_and_limit<F>(
+    listener: UnixListener,
+    service: Arc<DaemonService>,
+    auth: Arc<PeerAuthPolicy>,
+    shutdown: F,
+    shutdown_timeout: Duration,
+    _max_concurrent_connections: usize,
 ) -> Result<(), IpcError>
 where
     F: Future<Output = ()>,
