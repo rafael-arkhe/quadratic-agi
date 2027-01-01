@@ -6,11 +6,13 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity,
-    promotion_approval_hash, read_frame, run_unix_server, run_unix_server_with_shutdown,
-    write_frame, AsyncSafetyPlane, AsyncSqliteJournal, CreatedSession, DaemonInitError,
-    DaemonService, ExecutedSession, JulesSessionExecutor, PeerAuthPolicy, RemoteSessionStatus,
-    SessionExecutionError, SessionExecutor, SocketCleanupGuard, UnixSafetyPlaneClient,
-    CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    load_verifier_config, promotion_approval_hash, read_frame, run_unix_server,
+    run_unix_server_with_shutdown, run_unix_server_with_shutdown_and_limit, write_frame,
+    AsyncSafetyPlane, AsyncSqliteJournal, CreatedSession, DaemonInitError, DaemonService,
+    ExecutedSession, IpcError, JulesSessionExecutor, PeerAuthPolicy, RemoteSessionStatus,
+    ServerConfig, SessionExecutionError, SessionExecutor, SocketCleanupGuard,
+    UnixSafetyPlaneClient, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY,
+    DEFAULT_SAFETY_PLANE_TIMEOUT, MAX_CONCURRENT_IPC_CONNECTIONS,
 };
 use arkhe_jules_journal::{
     ContentAddressedEvidenceStore, FileJournal, LeaseToken, ReconcileCandidate,
@@ -578,7 +580,7 @@ impl TestEnv {
             manifest,
             policy_digest: ContentHash::hash(b"v1"),
             journal_path: std::env::temp_dir().join(format!("{unique}-journal.db")),
-            socket_path: std::env::temp_dir().join(format!("{unique}.sock")),
+            socket_path: safety_plane_dir.join("daemon.sock"),
             safety_plane_dir,
             safety_plane_socket_path,
             lease_path,
@@ -7068,4 +7070,270 @@ async fn rejects_sidecar_clearance_with_unpinned_or_mismatched_workload_id() {
     );
 
     let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn ipc_rejects_excess_concurrent_connections_with_semaphore() {
+    assert_eq!(MAX_CONCURRENT_IPC_CONNECTIONS, 64);
+    assert_eq!(
+        ServerConfig::default().max_concurrent_connections,
+        MAX_CONCURRENT_IPC_CONNECTIONS
+    );
+
+    let env = TestEnv::new("ipc-semaphore");
+    let service = env.build_service().await.unwrap();
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_handle = tokio::spawn(run_unix_server_with_shutdown_and_limit(
+        listener,
+        service,
+        auth,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+        Duration::from_secs(5),
+        2,
+    ));
+
+    // Ocupa os 2 permits de concorrência mantendo conexões abertas sem enviar frame.
+    let held_conn_1 = UnixStream::connect(&env.socket_path).await.unwrap();
+    let held_conn_2 = UnixStream::connect(&env.socket_path).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // A 3ª conexão simultânea deve ser rejeitada fail-closed antes de alocar tarefa.
+    let saturated_resp = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    assert!(
+        matches!(
+            saturated_resp,
+            DaemonResponse::Error { ref code, ref message }
+                if code == "ipc_saturated" && message.contains("FAIL_CLOSED")
+        ),
+        "esperava erro ipc_saturated fail-closed, obteve {saturated_resp:?}"
+    );
+
+    // Libera 1 permit fechando uma conexão ativa; a próxima requisição deve passar.
+    drop(held_conn_1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let recovered_resp = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    assert!(
+        matches!(recovered_resp, DaemonResponse::Health(ref h) if h.ready),
+        "após liberar permit do semáforo, conexão IPC deve voltar a ser aceita: {recovered_resp:?}"
+    );
+
+    drop(held_conn_2);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("servidor IPC deve encerrar dentro do timeout")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn bind_restricted_unix_listener_rejects_symlink_and_enforces_0700_dir() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let base = std::env::temp_dir().join(format!(
+        "arkhe-ipc-bind-hardening-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sock_dir = base.join("ipc-dir");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Arquivo regular no caminho do socket deve ser rejeitado sem remoção.
+    let regular_file = sock_dir.join("regular.sock");
+    std::fs::write(&regular_file, b"do-not-delete").unwrap();
+    let regular_err = bind_restricted_unix_listener(&regular_file).unwrap_err();
+    assert!(
+        matches!(regular_err, IpcError::UnsafeSocketPath(_)),
+        "arquivo regular deve retornar UnsafeSocketPath, obteve {regular_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&regular_file).unwrap(),
+        b"do-not-delete",
+        "arquivo regular não pode ser sobrescrito nem removido"
+    );
+
+    // 2. Symlink apontando para arquivo regular (e symlink quebrado) devem ser rejeitados.
+    let symlink_path = sock_dir.join("symlink.sock");
+    std::os::unix::fs::symlink(&regular_file, &symlink_path).unwrap();
+    let symlink_err = bind_restricted_unix_listener(&symlink_path).unwrap_err();
+    assert!(
+        matches!(symlink_err, IpcError::UnsafeSocketPath(_)),
+        "symlink de socket deve retornar UnsafeSocketPath, obteve {symlink_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&regular_file).unwrap(),
+        b"do-not-delete",
+        "alvo do symlink não pode ser tocado"
+    );
+
+    let dangling_symlink = sock_dir.join("dangling.sock");
+    std::os::unix::fs::symlink(base.join("nonexistent-target"), &dangling_symlink).unwrap();
+    let dangling_err = bind_restricted_unix_listener(&dangling_symlink).unwrap_err();
+    assert!(
+        matches!(dangling_err, IpcError::UnsafeSocketPath(_)),
+        "symlink quebrado deve retornar UnsafeSocketPath, obteve {dangling_err:?}"
+    );
+
+    // 3. Diretório pai symlink deve ser rejeitado.
+    let symlink_parent = base.join("symlink-parent");
+    std::os::unix::fs::symlink(&sock_dir, &symlink_parent).unwrap();
+    let parent_symlink_err =
+        bind_restricted_unix_listener(&symlink_parent.join("daemon.sock")).unwrap_err();
+    assert!(
+        matches!(parent_symlink_err, IpcError::UnsafeSocketPath(_)),
+        "diretório pai symlink deve retornar UnsafeSocketPath, obteve {parent_symlink_err:?}"
+    );
+
+    // 4. Diretório pai compartilhado pertencente a outro UID (ex.: /tmp) deve falhar fechado.
+    let shared_tmp_sock = std::env::temp_dir().join(format!(
+        "arkhe-ipc-shared-tmp-reject-{}.sock",
+        std::process::id()
+    ));
+    let shared_tmp_err = bind_restricted_unix_listener(&shared_tmp_sock).unwrap_err();
+    assert!(
+        matches!(shared_tmp_err, IpcError::UnsafeSocketPath(_)),
+        "bind direto em /tmp deve ser rejeitado com UnsafeSocketPath, obteve {shared_tmp_err:?}"
+    );
+
+    // 5. Bind legítimo endurece o diretório pai para 0o700 e o socket para 0o600.
+    let valid_sock = sock_dir.join("daemon.sock");
+    let listener = bind_restricted_unix_listener(&valid_sock).unwrap();
+    let parent_mode = std::fs::symlink_metadata(&sock_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        parent_mode, 0o700,
+        "diretório pai do socket deve ter permissão 0o700"
+    );
+    let sock_meta = std::fs::symlink_metadata(&valid_sock).unwrap();
+    assert!(sock_meta.file_type().is_socket());
+    assert_eq!(
+        sock_meta.permissions().mode() & 0o777,
+        0o600,
+        "socket Unix deve ter permissão 0o600"
+    );
+
+    // 6. Re-bind sobre socket stale legítimo deve substituir apenas o socket com 0o600.
+    drop(listener);
+    let rebound = bind_restricted_unix_listener(&valid_sock).unwrap();
+    let rebound_meta = std::fs::symlink_metadata(&valid_sock).unwrap();
+    assert!(rebound_meta.file_type().is_socket());
+    assert_eq!(rebound_meta.permissions().mode() & 0o777, 0o600);
+    drop(rebound);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn verifier_config_rejects_duplicate_json_keys_f01() {
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-verifier-f01-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Chave duplicada no nível raiz.
+    let dup_root = dir.join("dup-root.json");
+    std::fs::write(
+        &dup_root,
+        r#"{"signer_key_id":"v1","signer_key_id":"v2","repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
+    )
+    .unwrap();
+    let err = load_verifier_config(&dup_root).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "chave duplicada na raiz deve falhar fechado sob F0.1: {err}"
+    );
+
+    // 2. Chave duplicada aninhada em repo_sources.
+    let dup_nested = dir.join("dup-nested.json");
+    std::fs::write(
+        &dup_nested,
+        r#"{"repo_sources":{"owner/demo":"/tmp/safe","owner/demo":"/tmp/evil"},"allowed_commands":[["cargo","test"]]}"#,
+    )
+    .unwrap();
+    let err = load_verifier_config(&dup_nested).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "chave duplicada aninhada deve falhar fechado sob F0.1: {err}"
+    );
+
+    // 3. Colisão de normalização Unicode NFC em chaves de objeto.
+    let nfc_collision = dir.join("nfc-collision.json");
+    std::fs::write(
+        &nfc_collision,
+        "{\"repo_sources\":{\"cafe\u{0301}\":\"/tmp/a\",\"caf\u{00e9}\":\"/tmp/b\"},\"allowed_commands\":[[\"cargo\",\"test\"]]}",
+    )
+    .unwrap();
+    let err = load_verifier_config(&nfc_collision).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "colisão NFC em chaves JSON deve falhar fechado sob F0.1: {err}"
+    );
+
+    // 4. Profundidade de aninhamento > 32 (DEFAULT_MAX_JSON_DEPTH).
+    let deep = dir.join("deep.json");
+    let deep_payload = format!("{}{}", "[".repeat(40), "]".repeat(40));
+    std::fs::write(&deep, deep_payload).unwrap();
+    let err = load_verifier_config(&deep).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "profundidade > 32 deve falhar fechado sob F0.1: {err}"
+    );
+
+    // 5. Surrogate UTF-16 inválido.
+    let bad_surrogate = dir.join("bad-surrogate.json");
+    std::fs::write(
+        &bad_surrogate,
+        r#"{"signer_key_id":"\uD800","repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
+    )
+    .unwrap();
+    let err = load_verifier_config(&bad_surrogate).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "surrogate UTF-16 isolado deve falhar fechado sob F0.1: {err}"
+    );
+
+    // 6. Tokens remanescentes após o objeto raiz.
+    let trailing = dir.join("trailing.json");
+    std::fs::write(
+        &trailing,
+        r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]} {"extra":true}"#,
+    )
+    .unwrap();
+    let err = load_verifier_config(&trailing).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "tokens remanescentes devem falhar fechado sob F0.1: {err}"
+    );
+
+    // 7. Configuração válida deve passar normalmente.
+    let valid = dir.join("valid.json");
+    std::fs::write(
+        &valid,
+        r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
+    )
+    .unwrap();
+    let cfg = load_verifier_config(&valid).unwrap();
+    assert_eq!(
+        cfg.repo_sources.get("owner/demo").map(String::as_str),
+        Some("/tmp/demo")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
