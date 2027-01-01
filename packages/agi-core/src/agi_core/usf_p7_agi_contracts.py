@@ -17,7 +17,8 @@ Todas as validações fail-closed evitam `assert` para permanecerem íntegras so
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -32,7 +33,74 @@ USF_P7_AGI_DISPATCH_SCHEMA_VERSION: str = "arkhe.usf-p7-agi-dispatch.v1"
 USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION: str = "arkhe.usf-p7-agi-containment.v1"
 USF_P7_AGI_EVIDENCE_SCHEMA_VERSION: str = "arkhe.usf-p7-agi-evidence.v1"
 USF_P7_AGI_PROMOTION_SCHEMA_VERSION: str = "arkhe.usf-p7-agi-promotion.v1"
+USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION: str = "arkhe.usf-p7-standalone-app-snapshot.v1"
+USF_P7_P2P_VALIDATION_SCHEMA_VERSION: str = "arkhe.usf-p7-p2p-validation.v1"
+USF_P7_DEPIN_JOB_SCHEMA_VERSION: str = "arkhe.usf-p7-depin-job-protocol.v1"
 USF_P7_AGI_CANONICALIZATION: str = "RFC8785-JCS"
+
+AGI_EPISTEMIC_CLAIM_SEPARATION: str = "Simulação ≠ Autoridade ≠ AGI Demonstrada"
+AGI_ACTION_GATE_FUNNEL_STAGES: tuple[str, ...] = ("G0", "G1", "G2", "G3", "G4", "G5")
+AGI_ACTION_GATE_FAIL_STAGE: str = "G_FAIL"
+AGI_O06_CHECKLIST_TOTAL: int = 48
+AGI_AGITB_SIGNALS_COUNT: int = 12
+AGI_DPG_S1_STATUS_CODE: str = "DPG · S1 REJECTED_UNGROUNDED"
+ARKHE_SDP1_PREFIX: str = "arkhe-sdp1:"
+ARKHE_JOB_PROTOCOL_VERSION: str = "ARKHE-JOB-PROTOCOL-v0.1"
+ARKHE_JOB_PROTOCOL_STAGES: tuple[str, ...] = ("check_address", "call_token", "dispatch")
+ARKHE_P2P_AEAD_CIPHER: str = "XChaCha20-Poly1305"
+ARKHE_P2P_CONTENT_HASH: str = "BLAKE3-256"
+ARKHE_P2P_SYMMETRIC_NAT_NOTICE: str = "SYMMETRIC_NAT_HOLE_PUNCH_LIMIT"
+
+AGI_STANDALONE_SIX_LAYERS: tuple[str, ...] = (
+    "L1_SHELL_COMMAND_CENTER",
+    "L2_COGNITIVE_COMPOSER_CITATIONS",
+    "L3_ARTIFACTS_SANDBOX_ACTIONGATE",
+    "L4_AUDIT_CALIBRATION_PROOFS",
+    "L5_CONTAINMENT_ASI_GOVERNANCE",
+    "L6_VISUAL_SYSTEM_A11Y",
+)
+
+USF_P7_STANDALONE_APP_SNAPSHOT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "canonicalization",
+        "base_agi_snapshot_sha256",
+        "tau_status",
+        "tau_authority_enabled",
+        "fail_closed_banner_required",
+        "epistemic_claim_separation",
+        "freeze_authorized",
+        "freeze_gate_status",
+        "ui_security_authority",
+        "ui_security_authority_label",
+        "policy_authority",
+        "original_rc4_source_127ed848",
+        "normative_gates",
+        "six_layers",
+        "dpg_s1_status",
+        "wormgraph_neg",
+        "action_gate_funnel",
+        "audit_o06_calibration",
+        "governance_l7_l10",
+        "p2p_boundary_profile",
+        "jcs_sha256",
+    }
+)
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_DID_ED25519_RE = re.compile(r"^did:(key:z[1-9A-HJ-NP-Za-km-z]{32,}|arkhe:[a-z0-9._-]{4,64})$")
+_MOCK_PEER_SOURCES: frozenset[str] = frozenset(
+    {"mock", "synthetic", "fixture", "fake", "stub", "simulated", "demo"}
+)
+_MOCK_PEER_ID_PREFIXES: tuple[str, ...] = (
+    "mock-",
+    "mock_",
+    "fake-",
+    "fake_",
+    "demo-",
+    "synthetic-",
+    "stub-",
+)
 
 USF_P7_AGI_FREEZE_GATE: str = "Freeze Gate: NOT_AUTHORIZED"
 USF_P7_AGI_FREEZE_GATE_STATUS: str = "NOT_AUTHORIZED"
@@ -184,14 +252,28 @@ def _require_canonical_normative_gates(gates: Mapping[str, str]) -> None:
         )
 
 
-def _require_sha256_hex64(value: str, *, field_name: str) -> None:
+def _is_trivial_placeholder_hex64(cleaned_hex: str) -> bool:
+    """Identifica digest hexadecimal 64-chars trivial/uniforme (ex.: 0000..., aaaa..., ffff...)."""
+    return len(cleaned_hex) == 64 and len(set(cleaned_hex)) == 1
+
+
+def _require_sha256_hex64(
+    value: str,
+    *,
+    field_name: str,
+    reject_uniform_placeholder: bool = False,
+) -> None:
     if not isinstance(value, str):
         raise ValueError(f"FAIL_CLOSED: {field_name!r} deve ser string hexadecimal SHA-256.")
     cleaned = value.strip().lower()
     if cleaned.startswith("sha256:"):
         cleaned = cleaned[len("sha256:") :]
-    if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+    if not _HEX64_RE.fullmatch(cleaned):
         raise ValueError(f"FAIL_CLOSED: {field_name!r} não é um SHA-256 válido: {value!r}.")
+    if reject_uniform_placeholder and _is_trivial_placeholder_hex64(cleaned):
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name!r} contém digest placeholder uniforme proibido (USF-I02)."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -471,6 +553,7 @@ class AgiActionDispatchRequest:
     gate_g4_passed: bool = False
     requires_freeze_release: bool = False
     freeze_authorized_override: bool = False
+    tau_status: AgiTauStatus | None = None
 
 
 @dataclass(frozen=True)
@@ -736,14 +819,941 @@ class UsfP7AgiStudioPort(Protocol):
         ...
 
 
+# ---------------------------------------------------------------------------
+# Contratos Canônicos do Standalone App AGI (6 Camadas + tau + P2P P0–P8 + DePIN)
+# ---------------------------------------------------------------------------
+
+
+class P2pNodeProfile(StrEnum):
+    """Fronteira híbrida P2P (`P3`): Browser Node vs Native Full Node / Daemon."""
+
+    BROWSER_NODE = "BROWSER_NODE"
+    NATIVE_FULL_NODE_DAEMON = "NATIVE_FULL_NODE_DAEMON"
+
+
+class P2pTransportKind(StrEnum):
+    """Transportes suportados na malha de conectividade P2P (`P2–P3`)."""
+
+    WEBRTC = "WEBRTC"
+    WEBTRANSPORT = "WEBTRANSPORT"
+    LIBP2P_CIRCUIT_RELAY_V2 = "LIBP2P_CIRCUIT_RELAY_V2"
+    LIBP2P_DCUTR = "LIBP2P_DCUTR"
+    TOR_ONION = "TOR_ONION"
+    WIREGUARD = "WIREGUARD"
+
+
+P2P_BROWSER_FORBIDDEN_TRANSPORTS: frozenset[P2pTransportKind] = frozenset(
+    {P2pTransportKind.TOR_ONION, P2pTransportKind.WIREGUARD}
+)
+
+
+class BitstringStatusState(StrEnum):
+    """Estado de credencial na W3C Bitstring Status List v1.0 (`P0` / `I-02`)."""
+
+    ACTIVE = "ACTIVE"
+    REVOKED = "REVOKED"
+    SUSPENDED = "SUSPENDED"
+    UNKNOWN = "UNKNOWN"
+    UNAVAILABLE = "UNAVAILABLE"
+
+
+class WorkerContainmentState(StrEnum):
+    """Estado real de suspensão/contenção de worker/peer (`P8`: `ACK != STOPPED`)."""
+
+    RUNNING = "RUNNING"
+    ACK_RECEIVED = "ACK_RECEIVED"
+    STOPPED = "STOPPED"
+    QUARANTINED = "QUARANTINED"
+    UNKNOWN = "UNKNOWN"
+
+
+class DepinJobStage(StrEnum):
+    """Estágios ordenados obrigatórios do `ARKHE-JOB-PROTOCOL-v0.1` (`P5`)."""
+
+    CHECK_ADDRESS = "check_address"
+    CALL_TOKEN = "call_token"
+    DISPATCH = "dispatch"
+
+
+class P2pBoundaryVerdictCode(StrEnum):
+    """Vereditos fail-closed da validação de fronteira P2P (`P0–P8`)."""
+
+    ALLOWED = "ALLOWED"
+    REJECTED_BROWSER_TRANSPORT_FORBIDDEN = "REJECTED_BROWSER_TRANSPORT_FORBIDDEN"
+    REJECTED_P0_ADMISSION_FAILED = "REJECTED_P0_ADMISSION_FAILED"
+    REJECTED_SDP1_ENVELOPE_INVALID = "REJECTED_SDP1_ENVELOPE_INVALID"
+    REJECTED_MOCK_PEERS_FORBIDDEN = "REJECTED_MOCK_PEERS_FORBIDDEN"
+    REJECTED_ACK_NOT_STOPPED = "REJECTED_ACK_NOT_STOPPED"
+    REJECTED_TAU_NOT_VERIFIED = "REJECTED_TAU_NOT_VERIFIED"
+
+
+class DepinJobVerdictCode(StrEnum):
+    """Vereditos fail-closed do protocolo DePIN `ARKHE-JOB-PROTOCOL-v0.1`."""
+
+    ALLOWED = "ALLOWED"
+    REJECTED_TAU_NOT_VERIFIED = "REJECTED_TAU_NOT_VERIFIED"
+    REJECTED_INVALID_STAGE_SEQUENCE = "REJECTED_INVALID_STAGE_SEQUENCE"
+    REJECTED_ACTION_GATE_BLOCKED = "REJECTED_ACTION_GATE_BLOCKED"
+    REJECTED_STORAGE_AEAD_INVALID = "REJECTED_STORAGE_AEAD_INVALID"
+    REJECTED_UNVERIFIED_RESULT = "REJECTED_UNVERIFIED_RESULT"
+
+
+@dataclass(frozen=True)
+class StandaloneAppLayerSummary:
+    """Resumo verificável de uma das 6 camadas funcionais do Standalone App AGI."""
+
+    layer_id: str
+    title_pt_br: str
+    status: str
+    local_first_endpoint: str | None
+    capabilities: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self.layer_id not in AGI_STANDALONE_SIX_LAYERS:
+            raise ValueError(
+                f"FAIL_CLOSED: layer_id inválido para Standalone App AGI: {self.layer_id!r}."
+            )
+        _require_non_empty_str(self.title_pt_br, field_name="title_pt_br")
+        _require_non_empty_str(self.status, field_name="status")
+        if not self.capabilities:
+            raise ValueError("FAIL_CLOSED: capabilities da camada não pode ser vazia.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resumo da camada funcional em dicionário JSON determinístico."""
+        return {
+            "layer_id": self.layer_id,
+            "title_pt_br": self.title_pt_br,
+            "status": self.status,
+            "local_first_endpoint": self.local_first_endpoint,
+            "capabilities": list(self.capabilities),
+        }
+
+
+@dataclass(frozen=True)
+class DpgS1FilterSummary:
+    """Status do filtro `DPG · S1 REJECTED_UNGROUNDED` (Camada 2)."""
+
+    status_code: str
+    rejected_ungrounded_count: int
+    enforced_fail_closed: bool
+
+    def __post_init__(self) -> None:
+        if self.status_code != AGI_DPG_S1_STATUS_CODE:
+            raise ValueError(
+                f"FAIL_CLOSED: status_code DPG S1 inválido: {self.status_code!r} "
+                f"(esperado {AGI_DPG_S1_STATUS_CODE!r})."
+            )
+        if (
+            isinstance(self.rejected_ungrounded_count, bool)
+            or not isinstance(self.rejected_ungrounded_count, int)
+            or self.rejected_ungrounded_count < 0
+        ):
+            raise ValueError("FAIL_CLOSED: rejected_ungrounded_count deve ser inteiro >= 0.")
+        if self.enforced_fail_closed is not True:
+            raise ValueError("FAIL_CLOSED: filtro DPG S1 deve operar sempre em modo fail-closed.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resumo DPG S1 em dicionário determinístico."""
+        return {
+            "status_code": self.status_code,
+            "rejected_ungrounded_count": int(self.rejected_ungrounded_count),
+            "enforced_fail_closed": True,
+        }
+
+
+@dataclass(frozen=True)
+class WormGraphNegSummary:
+    """Resumo navegável do `WormGraph` com filtro `NEG` e linha causal JCS (Camada 2)."""
+
+    neg_filter_active: bool
+    neg_nodes_count: int
+    jcs_causal_timeline_enabled: bool
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.neg_nodes_count, bool)
+            or not isinstance(self.neg_nodes_count, int)
+            or self.neg_nodes_count < 0
+        ):
+            raise ValueError("FAIL_CLOSED: neg_nodes_count deve ser inteiro >= 0.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resumo WormGraph NEG em dicionário determinístico."""
+        return {
+            "neg_filter_active": bool(self.neg_filter_active),
+            "neg_nodes_count": int(self.neg_nodes_count),
+            "jcs_causal_timeline_enabled": bool(self.jcs_causal_timeline_enabled),
+        }
+
+
+@dataclass(frozen=True)
+class ActionGateFunnelSummary:
+    """Resumo do funil `ActionGate` (`G0..G5` + `G_FAIL`) na Camada 3."""
+
+    stages: Mapping[str, str]
+    g_fail_queue_count: int
+    g_fail_status: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.stages, Mapping):
+            raise ValueError("FAIL_CLOSED: stages do funil ActionGate deve ser um mapeamento.")
+        missing = [s for s in AGI_ACTION_GATE_FUNNEL_STAGES if s not in self.stages]
+        extra = [s for s in self.stages if s not in AGI_ACTION_GATE_FUNNEL_STAGES]
+        if missing or extra:
+            raise ValueError(
+                f"FAIL_CLOSED: funil ActionGate deve cobrir exatamente G0..G5 "
+                f"(missing={missing}, extra={extra})."
+            )
+        if (
+            isinstance(self.g_fail_queue_count, bool)
+            or not isinstance(self.g_fail_queue_count, int)
+            or self.g_fail_queue_count < 0
+        ):
+            raise ValueError("FAIL_CLOSED: g_fail_queue_count deve ser inteiro >= 0.")
+        _require_non_empty_str(self.g_fail_status, field_name="g_fail_status")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o funil ActionGate G0..G5 + G_FAIL em dicionário determinístico."""
+        return {
+            "stages": {stage: str(self.stages[stage]) for stage in AGI_ACTION_GATE_FUNNEL_STAGES},
+            "g_fail_stage": AGI_ACTION_GATE_FAIL_STAGE,
+            "g_fail_queue_count": int(self.g_fail_queue_count),
+            "g_fail_status": self.g_fail_status,
+        }
+
+
+@dataclass(frozen=True)
+class AuditCalibrationO06Summary:
+    """Resumo `O-06 48/48` + `12 AGITB` + `Xu-TGR` + `O-05` + `Lean 4 + WASM` (Camada 4)."""
+
+    o06_verified_items: int
+    o06_total_items: int
+    agitb_signals_count: int
+    xu_tgr_drift_status: str
+    o05_independent_reproduction_status: str
+    lean4_wasm_parity_verified: bool
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.o06_total_items, bool)
+            or not isinstance(self.o06_total_items, int)
+            or self.o06_total_items != AGI_O06_CHECKLIST_TOTAL
+        ):
+            raise ValueError(
+                f"FAIL_CLOSED: o06_total_items deve ser exatamente {AGI_O06_CHECKLIST_TOTAL}."
+            )
+        if (
+            isinstance(self.o06_verified_items, bool)
+            or not isinstance(self.o06_verified_items, int)
+            or self.o06_verified_items < 0
+            or self.o06_verified_items > self.o06_total_items
+        ):
+            raise ValueError(
+                f"FAIL_CLOSED: o06_verified_items fora do intervalo [0, {self.o06_total_items}]."
+            )
+        if (
+            isinstance(self.agitb_signals_count, bool)
+            or not isinstance(self.agitb_signals_count, int)
+            or self.agitb_signals_count != AGI_AGITB_SIGNALS_COUNT
+        ):
+            raise ValueError(
+                f"FAIL_CLOSED: agitb_signals_count deve ser exatamente {AGI_AGITB_SIGNALS_COUNT}."
+            )
+        _require_non_empty_str(self.xu_tgr_drift_status, field_name="xu_tgr_drift_status")
+        _require_non_empty_str(
+            self.o05_independent_reproduction_status,
+            field_name="o05_independent_reproduction_status",
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resumo de auditoria O-06/AGITB/Xu-TGR/O-05 em dicionário determinístico."""
+        return {
+            "o06_verified_items": int(self.o06_verified_items),
+            "o06_total_items": int(self.o06_total_items),
+            "o06_ratio": f"{int(self.o06_verified_items)}/{int(self.o06_total_items)}",
+            "agitb_signals_count": int(self.agitb_signals_count),
+            "xu_tgr_drift_status": self.xu_tgr_drift_status,
+            "o05_independent_reproduction_status": self.o05_independent_reproduction_status,
+            "lean4_wasm_parity_verified": bool(self.lean4_wasm_parity_verified),
+        }
+
+
+@dataclass(frozen=True)
+class GovernanceL7L10Summary:
+    """Resumo de governança ASI `L7–L10` (Guardian AIs α/β/γ, Warden Triumvirate, L8, L10 4/7)."""
+
+    governance_levels: tuple[str, ...]
+    l7_guardians_active: tuple[str, ...]
+    l7_warden_triumvirate_active: bool
+    l8_authority_token_valid: bool
+    l10_quorum_threshold: str
+    l10_fleet_quarantine_ready: bool
+
+    def __post_init__(self) -> None:
+        if tuple(self.governance_levels) != AGI_ASI_GOVERNANCE_LEVELS:
+            raise ValueError("FAIL_CLOSED: governance_levels deve cobrir exatamente L7..L10.")
+        if tuple(self.l7_guardians_active) != ("alpha", "beta", "gamma"):
+            raise ValueError(
+                "FAIL_CLOSED: l7_guardians_active deve cobrir ('alpha', 'beta', 'gamma')."
+            )
+        if self.l10_quorum_threshold != "4/7":
+            raise ValueError("FAIL_CLOSED: l10_quorum_threshold deve ser '4/7'.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resumo de governança ASI L7–L10 em dicionário determinístico."""
+        return {
+            "governance_levels": list(self.governance_levels),
+            "l7_guardians_active": list(self.l7_guardians_active),
+            "l7_warden_triumvirate_active": bool(self.l7_warden_triumvirate_active),
+            "l8_authority_token_valid": bool(self.l8_authority_token_valid),
+            "l10_quorum_threshold": self.l10_quorum_threshold,
+            "l10_fleet_quarantine_ready": bool(self.l10_fleet_quarantine_ready),
+        }
+
+
+@dataclass(frozen=True)
+class StandaloneAppAgiSnapshot:
+    """Snapshot Canônico do Standalone App AGI (`tau` + 6 Camadas) selado por RFC 8785 JCS SHA-256."""
+
+    schema_version: str
+    canonicalization: str
+    base_agi_snapshot_sha256: str
+    tau_status: AgiTauStatus
+    tau_authority_enabled: bool
+    fail_closed_banner_required: bool
+    epistemic_claim_separation: str
+    freeze_authorized: bool
+    freeze_gate_status: str
+    ui_security_authority: str
+    ui_security_authority_label: str
+    policy_authority: str
+    original_rc4_source_127ed848: str
+    normative_gates: Mapping[str, str]
+    six_layers: tuple[StandaloneAppLayerSummary, ...]
+    dpg_s1_status: DpgS1FilterSummary
+    wormgraph_neg: WormGraphNegSummary
+    action_gate_funnel: ActionGateFunnelSummary
+    audit_o06_calibration: AuditCalibrationO06Summary
+    governance_l7_l10: GovernanceL7L10Summary
+    p2p_boundary_profile: P2pNodeProfile
+    jcs_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.schema_version != USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION:
+            raise ValueError(
+                "FAIL_CLOSED: schema_version inválido no snapshot Standalone App AGI: "
+                f"{self.schema_version!r}."
+            )
+        if self.canonicalization != USF_P7_AGI_CANONICALIZATION:
+            raise ValueError(f"FAIL_CLOSED: canonicalization inválida: {self.canonicalization!r}.")
+        if not isinstance(self.tau_status, AgiTauStatus):
+            raise ValueError(f"FAIL_CLOSED: tau_status inválido: {self.tau_status!r}.")
+        expected_tau_authority = self.tau_status is AgiTauStatus.VERIFIED
+        if self.tau_authority_enabled is not expected_tau_authority:
+            raise ValueError(
+                "FAIL_CLOSED: tau_authority_enabled só pode ser True quando tau_status == VERIFIED."
+            )
+        if self.fail_closed_banner_required is not (not expected_tau_authority):
+            raise ValueError(
+                "FAIL_CLOSED: fail_closed_banner_required deve ser True sempre que tau_status != VERIFIED."
+            )
+        if self.epistemic_claim_separation != AGI_EPISTEMIC_CLAIM_SEPARATION:
+            raise ValueError(
+                "FAIL_CLOSED: epistemic_claim_separation deve permanecer "
+                f"{AGI_EPISTEMIC_CLAIM_SEPARATION!r}."
+            )
+        if (
+            self.freeze_authorized is not False
+            or self.freeze_gate_status != USF_P7_AGI_FREEZE_GATE_STATUS
+        ):
+            raise ValueError("FAIL_CLOSED: Freeze Gate deve permanecer NOT_AUTHORIZED.")
+        if (
+            self.ui_security_authority != USF_P7_AGI_UI_SECURITY_AUTHORITY
+            or self.ui_security_authority_label != USF_P7_AGI_UI_SECURITY_AUTHORITY_LABEL
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: ui_security_authority deve permanecer NONE (Sem autoridade de segurança)."
+            )
+        if self.policy_authority != USF_P7_AGI_POLICY_AUTHORITY:
+            raise ValueError(
+                f"FAIL_CLOSED: policy_authority deve permanecer {USF_P7_AGI_POLICY_AUTHORITY!r}."
+            )
+        if self.original_rc4_source_127ed848 != USF_P7_AGI_RC4_STATUS_VALUE:
+            raise ValueError(
+                "FAIL_CLOSED: ORIGINAL_RC4_SOURCE_127ED848 deve permanecer NOT_RECOVERED."
+            )
+        _require_canonical_normative_gates(self.normative_gates)
+        layer_ids = tuple(layer.layer_id for layer in self.six_layers)
+        if layer_ids != AGI_STANDALONE_SIX_LAYERS:
+            raise ValueError(
+                "FAIL_CLOSED: six_layers deve conter exatamente as 6 camadas canônicas em ordem."
+            )
+        if not isinstance(self.p2p_boundary_profile, P2pNodeProfile):
+            raise ValueError(
+                f"FAIL_CLOSED: p2p_boundary_profile inválido: {self.p2p_boundary_profile!r}."
+            )
+        _require_sha256_hex64(
+            self.base_agi_snapshot_sha256,
+            field_name="base_agi_snapshot_sha256",
+            reject_uniform_placeholder=True,
+        )
+        _require_sha256_hex64(
+            self.jcs_sha256,
+            field_name="jcs_sha256",
+            reject_uniform_placeholder=True,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o snapshot canônico do Standalone App AGI em dicionário JSON determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "canonicalization": self.canonicalization,
+            "base_agi_snapshot_sha256": self.base_agi_snapshot_sha256,
+            "tau_status": self.tau_status.value,
+            "tau_authority_enabled": self.tau_authority_enabled,
+            "fail_closed_banner_required": self.fail_closed_banner_required,
+            "epistemic_claim_separation": self.epistemic_claim_separation,
+            "freeze_authorized": self.freeze_authorized,
+            "freeze_gate_status": self.freeze_gate_status,
+            "ui_security_authority": self.ui_security_authority,
+            "ui_security_authority_label": self.ui_security_authority_label,
+            "policy_authority": self.policy_authority,
+            "original_rc4_source_127ed848": self.original_rc4_source_127ed848,
+            "normative_gates": dict(self.normative_gates),
+            "six_layers": [layer.to_dict() for layer in self.six_layers],
+            "dpg_s1_status": self.dpg_s1_status.to_dict(),
+            "wormgraph_neg": self.wormgraph_neg.to_dict(),
+            "action_gate_funnel": self.action_gate_funnel.to_dict(),
+            "audit_o06_calibration": self.audit_o06_calibration.to_dict(),
+            "governance_l7_l10": self.governance_l7_l10.to_dict(),
+            "p2p_boundary_profile": self.p2p_boundary_profile.value,
+            "jcs_sha256": self.jcs_sha256,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses P2P (`P0–P8`) e DePIN (`ARKHE-JOB-PROTOCOL-v0.1`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class P2pMandateAdmissionRequest:
+    """Admissão fail-closed `P0` (`DID/Ed25519` + `Mandate` TTL monotônico + Bitstring v1.0)."""
+
+    peer_did: str
+    ed25519_signature_hex: str
+    ed25519_signature_verified: bool
+    mandate_id: str
+    mandate_issued_at_ns: int
+    mandate_expires_at_ns: int
+    now_ns: int
+    monotonic_seq: int
+    last_seen_seq: int
+    bitstring_status: BitstringStatusState | str
+    bitstring_list_version: str = "W3C-Bitstring-Status-List-v1.0"
+    bitstring_checked_on_consumption: bool = True
+
+
+@dataclass(frozen=True)
+class ArkheSdp1Envelope:
+    """Envelope WebRTC Direct OOB SDP/QR `arkhe-sdp1:...` sem downgrade silencioso (`P2`)."""
+
+    raw_envelope: str
+    signature_hex: str
+    signature_verified: bool
+    requested_security_profile: str
+    negotiated_security_profile: str
+    silent_downgrade_attempted: bool = False
+    symmetric_nat_detected: bool = False
+    relay_fallback_authorized: bool = False
+
+
+@dataclass(frozen=True)
+class P2pPeerObservation:
+    """Observação de peer na malha P2P sujeita à proibição de peers mockados (`I-11`)."""
+
+    peer_id: str
+    source: str
+    is_mock: bool = False
+    evidence_digest_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class P2pWorkerStopObservation:
+    """Observação de suspensão real de worker/peer (`P8`: `ACK != STOPPED`)."""
+
+    worker_id: str
+    state: WorkerContainmentState | str
+    stop_receipt_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class P2pBoundaryValidationRequest:
+    """Solicitação integrada de validação da fronteira P2P `P0–P8`."""
+
+    node_profile: P2pNodeProfile | str
+    requested_transports: tuple[P2pTransportKind | str, ...]
+    tau_status: AgiTauStatus | str = AgiTauStatus.VERIFIED
+    admission: P2pMandateAdmissionRequest | None = None
+    sdp1_envelope: ArkheSdp1Envelope | None = None
+    observed_peers: tuple[P2pPeerObservation, ...] = ()
+    worker_stop_observations: tuple[P2pWorkerStopObservation, ...] = ()
+    require_worker_stopped: bool = False
+
+
+@dataclass(frozen=True)
+class P2pBoundaryValidationVerdict:
+    """Veredito fail-closed selado por RFC 8785 JCS SHA-256 para a fronteira P2P `P0–P8`."""
+
+    schema_version: str
+    node_profile: str
+    verdict: P2pBoundaryVerdictCode
+    allowed: bool
+    failed_checks: tuple[str, ...]
+    warnings_pt_br: tuple[str, ...]
+    reason_code: str
+    reason_pt_br: str
+    normative_gates: Mapping[str, str]
+    receipt_jcs_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.schema_version != USF_P7_P2P_VALIDATION_SCHEMA_VERSION:
+            raise ValueError(
+                f"FAIL_CLOSED: schema_version inválido na validação P2P: {self.schema_version!r}."
+            )
+        _require_canonical_normative_gates(self.normative_gates)
+        _require_sha256_hex64(
+            self.receipt_jcs_sha256,
+            field_name="receipt_jcs_sha256",
+            reject_uniform_placeholder=True,
+        )
+        if self.allowed and self.verdict is not P2pBoundaryVerdictCode.ALLOWED:
+            raise ValueError("FAIL_CLOSED: allowed=True exige verdict=ALLOWED.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o veredito de validação P2P em dicionário JSON determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "node_profile": self.node_profile,
+            "verdict": self.verdict.value,
+            "allowed": self.allowed,
+            "failed_checks": list(self.failed_checks),
+            "warnings_pt_br": list(self.warnings_pt_br),
+            "reason_code": self.reason_code,
+            "reason_pt_br": self.reason_pt_br,
+            "normative_gates": dict(self.normative_gates),
+            "receipt_jcs_sha256": self.receipt_jcs_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class DepinJobProtocolRequest:
+    """Solicitação `ARKHE-JOB-PROTOCOL-v0.1` (`check_address -> call_token -> dispatch`) via `ActionGate`."""
+
+    job_id: str
+    protocol_version: str
+    completed_stages: tuple[DepinJobStage | str, ...]
+    target_stage: DepinJobStage | str
+    tau_status: AgiTauStatus | str
+    action_gates_passed: Mapping[str, bool]
+    safety_veto_triggered: bool = False
+    aead_cipher: str = ARKHE_P2P_AEAD_CIPHER
+    content_hash_alg: str = ARKHE_P2P_CONTENT_HASH
+    payload_blake3_hex: str = ""
+    independent_result_verified: bool = False
+
+
+@dataclass(frozen=True)
+class DepinJobProtocolVerdict:
+    """Veredito fail-closed selado por JCS SHA-256 para o protocolo DePIN `ARKHE-JOB-PROTOCOL-v0.1`."""
+
+    schema_version: str
+    job_id: str
+    protocol_version: str
+    target_stage: str
+    verdict: DepinJobVerdictCode
+    allowed: bool
+    failed_checks: tuple[str, ...]
+    reason_code: str
+    reason_pt_br: str
+    normative_gates: Mapping[str, str]
+    receipt_jcs_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.schema_version != USF_P7_DEPIN_JOB_SCHEMA_VERSION:
+            raise ValueError(
+                f"FAIL_CLOSED: schema_version inválido no protocolo DePIN: {self.schema_version!r}."
+            )
+        _require_canonical_normative_gates(self.normative_gates)
+        _require_sha256_hex64(
+            self.receipt_jcs_sha256,
+            field_name="receipt_jcs_sha256",
+            reject_uniform_placeholder=True,
+        )
+        if self.allowed and self.verdict is not DepinJobVerdictCode.ALLOWED:
+            raise ValueError("FAIL_CLOSED: allowed=True exige verdict=ALLOWED.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o veredito do protocolo DePIN em dicionário JSON determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "job_id": self.job_id,
+            "protocol_version": self.protocol_version,
+            "target_stage": self.target_stage,
+            "verdict": self.verdict.value,
+            "allowed": self.allowed,
+            "failed_checks": list(self.failed_checks),
+            "reason_code": self.reason_code,
+            "reason_pt_br": self.reason_pt_br,
+            "normative_gates": dict(self.normative_gates),
+            "receipt_jcs_sha256": self.receipt_jcs_sha256,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Validadores Puros Fail-Closed (`tau`, P2P `P0–P8`, DePIN — seguros sob `-O`)
+# ---------------------------------------------------------------------------
+
+
+def validate_tau_authority_gate(tau_status: AgiTauStatus | str) -> tuple[bool, str]:
+    """Valida disciplina epistêmica `tau`: apenas `VERIFIED` libera autoridade mutável."""
+    parsed: AgiTauStatus | None = None
+    if isinstance(tau_status, AgiTauStatus):
+        parsed = tau_status
+    elif isinstance(tau_status, str):
+        try:
+            parsed = AgiTauStatus(tau_status.strip().upper())
+        except ValueError:
+            parsed = None
+
+    if parsed is AgiTauStatus.VERIFIED:
+        return True, "Disciplina epistêmica tau=VERIFIED confirmada."
+    label = parsed.value if parsed is not None else str(tau_status)
+    return (
+        False,
+        f"FAIL_CLOSED: controle mutável bloqueado porque tau={label!r} != 'VERIFIED'.",
+    )
+
+
+def validate_p2p_node_transport_boundary(
+    node_profile: P2pNodeProfile | str,
+    requested_transports: Sequence[P2pTransportKind | str],
+) -> tuple[bool, tuple[str, ...]]:
+    """Valida fronteira `Browser Node` vs `Native Full Node / Daemon` (`P3`).
+
+    Rejeita `TOR_ONION` e `WIREGUARD` em `BROWSER_NODE`.
+    """
+    errors: list[str] = []
+    profile: P2pNodeProfile | None = None
+    if isinstance(node_profile, P2pNodeProfile):
+        profile = node_profile
+    elif isinstance(node_profile, str):
+        try:
+            profile = P2pNodeProfile(node_profile.strip().upper())
+        except ValueError:
+            profile = None
+
+    if profile is None:
+        return False, (f"P3_INVALID_NODE_PROFILE:{node_profile!r}",)
+
+    if not requested_transports:
+        return False, ("P3_EMPTY_TRANSPORTS",)
+
+    for item in requested_transports:
+        transport: P2pTransportKind | None = None
+        if isinstance(item, P2pTransportKind):
+            transport = item
+        elif isinstance(item, str):
+            try:
+                transport = P2pTransportKind(item.strip().upper())
+            except ValueError:
+                transport = None
+        if transport is None:
+            errors.append(f"P3_UNKNOWN_TRANSPORT:{item!r}")
+            continue
+        if profile is P2pNodeProfile.BROWSER_NODE and transport in P2P_BROWSER_FORBIDDEN_TRANSPORTS:
+            errors.append(f"P3_BROWSER_FORBIDDEN_TRANSPORT:{transport.value}")
+
+    return len(errors) == 0, tuple(errors)
+
+
+def validate_p2p_p0_admission(
+    admission: P2pMandateAdmissionRequest,
+) -> tuple[bool, tuple[str, ...]]:
+    """Valida admissão fail-closed `P0` (`I-01`/`I-02`: DID/Ed25519 + Mandate TTL + Bitstring v1.0)."""
+    errors: list[str] = []
+
+    did = admission.peer_did.strip() if isinstance(admission.peer_did, str) else ""
+    if not _DID_ED25519_RE.fullmatch(did):
+        errors.append("P0_INVALID_DID")
+
+    sig = (
+        admission.ed25519_signature_hex.strip().lower()
+        if isinstance(admission.ed25519_signature_hex, str)
+        else ""
+    )
+    if (
+        len(sig) != 128
+        or any(ch not in "0123456789abcdef" for ch in sig)
+        or len(set(sig)) == 1
+        or admission.ed25519_signature_verified is not True
+    ):
+        errors.append("P0_ED25519_SIGNATURE_INVALID")
+
+    if not isinstance(admission.mandate_id, str) or not admission.mandate_id.strip():
+        errors.append("P0_MANDATE_ID_MISSING")
+
+    if (
+        isinstance(admission.mandate_issued_at_ns, bool)
+        or isinstance(admission.mandate_expires_at_ns, bool)
+        or isinstance(admission.now_ns, bool)
+        or admission.mandate_issued_at_ns < 0
+        or admission.mandate_expires_at_ns <= admission.mandate_issued_at_ns
+        or admission.now_ns < admission.mandate_issued_at_ns
+        or admission.now_ns > admission.mandate_expires_at_ns
+    ):
+        errors.append("P0_MANDATE_TTL_EXPIRED_OR_INVALID")
+
+    if (
+        isinstance(admission.monotonic_seq, bool)
+        or isinstance(admission.last_seen_seq, bool)
+        or admission.monotonic_seq <= admission.last_seen_seq
+        or admission.monotonic_seq <= 0
+    ):
+        errors.append("P0_MANDATE_NON_MONOTONIC_SEQ")
+
+    if admission.bitstring_list_version != "W3C-Bitstring-Status-List-v1.0":
+        errors.append("P0_BITSTRING_VERSION_INVALID")
+
+    if admission.bitstring_checked_on_consumption is not True:
+        errors.append("P0_BITSTRING_UNCHECKED_ON_CONSUMPTION")
+
+    bs_state: BitstringStatusState | None = None
+    if isinstance(admission.bitstring_status, BitstringStatusState):
+        bs_state = admission.bitstring_status
+    elif isinstance(admission.bitstring_status, str):
+        try:
+            bs_state = BitstringStatusState(admission.bitstring_status.strip().upper())
+        except ValueError:
+            bs_state = None
+
+    if bs_state is not BitstringStatusState.ACTIVE:
+        state_name = bs_state.value if bs_state is not None else str(admission.bitstring_status)
+        errors.append(f"P0_BITSTRING_STATUS_{state_name}")
+
+    return len(errors) == 0, tuple(errors)
+
+
+def validate_arkhe_sdp1_envelope(
+    envelope: ArkheSdp1Envelope,
+) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+    """Valida envelope WebRTC Direct OOB `arkhe-sdp1:...` sem downgrade silencioso (`P2`)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    raw = envelope.raw_envelope.strip() if isinstance(envelope.raw_envelope, str) else ""
+    if not raw.startswith(ARKHE_SDP1_PREFIX) or len(raw) <= len(ARKHE_SDP1_PREFIX):
+        errors.append("P2_SDP1_INVALID_PREFIX")
+
+    sig = envelope.signature_hex.strip().lower() if isinstance(envelope.signature_hex, str) else ""
+    if (
+        len(sig) != 128
+        or any(ch not in "0123456789abcdef" for ch in sig)
+        or len(set(sig)) == 1
+        or envelope.signature_verified is not True
+    ):
+        errors.append("P2_SDP1_SIGNATURE_INVALID")
+
+    req_prof = (
+        envelope.requested_security_profile.strip()
+        if isinstance(envelope.requested_security_profile, str)
+        else ""
+    )
+    neg_prof = (
+        envelope.negotiated_security_profile.strip()
+        if isinstance(envelope.negotiated_security_profile, str)
+        else ""
+    )
+    if (
+        envelope.silent_downgrade_attempted is True
+        or not req_prof
+        or not neg_prof
+        or req_prof != neg_prof
+    ):
+        errors.append("P2_SDP1_SILENT_DOWNGRADE_FORBIDDEN")
+
+    if envelope.symmetric_nat_detected:
+        warnings.append(
+            f"{ARKHE_P2P_SYMMETRIC_NAT_NOTICE}: NAT simétrico detectado; "
+            "hole punching direto indisponível sem relay autorizado."
+        )
+        if envelope.relay_fallback_authorized is not True:
+            errors.append("P2_SYMMETRIC_NAT_RELAY_REQUIRED")
+
+    return len(errors) == 0, tuple(errors), tuple(warnings)
+
+
+def validate_p2p_peers_no_mocks(
+    peers: Sequence[P2pPeerObservation],
+) -> tuple[bool, tuple[str, ...]]:
+    """Proíbe peers mockados ou métricas sintéticas na malha P2P (`I-11` / `P6`)."""
+    errors: list[str] = []
+    for peer in peers:
+        peer_id = peer.peer_id.strip() if isinstance(peer.peer_id, str) else ""
+        source = peer.source.strip().lower() if isinstance(peer.source, str) else ""
+        if not peer_id:
+            errors.append("I11_EMPTY_PEER_ID")
+            continue
+        if (
+            peer.is_mock is True
+            or source in _MOCK_PEER_SOURCES
+            or peer_id.lower().startswith(_MOCK_PEER_ID_PREFIXES)
+        ):
+            errors.append(f"I11_MOCK_PEER_FORBIDDEN:{peer_id}")
+        if peer.evidence_digest_sha256:
+            cleaned = peer.evidence_digest_sha256.strip().lower()
+            if cleaned.startswith("sha256:"):
+                cleaned = cleaned[len("sha256:") :]
+            if not _HEX64_RE.fullmatch(cleaned) or _is_trivial_placeholder_hex64(cleaned):
+                errors.append(f"I11_INVALID_OR_PLACEHOLDER_PEER_DIGEST:{peer_id}")
+    return len(errors) == 0, tuple(errors)
+
+
+def validate_worker_containment_ack_not_stopped(
+    observations: Sequence[P2pWorkerStopObservation],
+    *,
+    require_stopped: bool = True,
+) -> tuple[bool, tuple[str, ...]]:
+    """Enforça invariante `ACK != STOPPED` (`P8`): apenas `STOPPED` ou `QUARANTINED` com recibo válido conta."""
+    errors: list[str] = []
+    if require_stopped and not observations:
+        return False, ("P8_NO_WORKER_STOP_OBSERVATIONS",)
+
+    for obs in observations:
+        worker_id = obs.worker_id.strip() if isinstance(obs.worker_id, str) else ""
+        if not worker_id:
+            errors.append("P8_EMPTY_WORKER_ID")
+            continue
+        state: WorkerContainmentState | None = None
+        if isinstance(obs.state, WorkerContainmentState):
+            state = obs.state
+        elif isinstance(obs.state, str):
+            try:
+                state = WorkerContainmentState(obs.state.strip().upper())
+            except ValueError:
+                state = None
+
+        if state is WorkerContainmentState.ACK_RECEIVED:
+            errors.append(f"P8_ACK_NOT_STOPPED:{worker_id}")
+            continue
+        if state not in (WorkerContainmentState.STOPPED, WorkerContainmentState.QUARANTINED):
+            state_label = state.value if state is not None else str(obs.state)
+            errors.append(f"P8_WORKER_NOT_STOPPED:{worker_id}:{state_label}")
+            continue
+
+        receipt = (
+            obs.stop_receipt_sha256.strip().lower()
+            if isinstance(obs.stop_receipt_sha256, str)
+            else ""
+        )
+        if receipt.startswith("sha256:"):
+            receipt = receipt[len("sha256:") :]
+        if not _HEX64_RE.fullmatch(receipt) or _is_trivial_placeholder_hex64(receipt):
+            errors.append(f"P8_MISSING_OR_INVALID_STOP_RECEIPT:{worker_id}")
+
+    return len(errors) == 0, tuple(errors)
+
+
+def validate_depin_job_protocol_sequence(
+    completed_stages: Sequence[DepinJobStage | str],
+    target_stage: DepinJobStage | str,
+) -> tuple[bool, tuple[str, ...]]:
+    """Valida sequência estrita `check_address -> call_token -> dispatch` (`ARKHE-JOB-PROTOCOL-v0.1`)."""
+    errors: list[str] = []
+    target: DepinJobStage | None = None
+    if isinstance(target_stage, DepinJobStage):
+        target = target_stage
+    elif isinstance(target_stage, str):
+        try:
+            target = DepinJobStage(target_stage.strip().lower())
+        except ValueError:
+            target = None
+
+    if target is None:
+        return False, (f"P5_UNKNOWN_TARGET_STAGE:{target_stage!r}",)
+
+    normalized_completed: list[str] = []
+    for st in completed_stages:
+        if isinstance(st, DepinJobStage):
+            normalized_completed.append(st.value)
+        elif isinstance(st, str):
+            val = st.strip().lower()
+            if val not in ARKHE_JOB_PROTOCOL_STAGES:
+                errors.append(f"P5_UNKNOWN_COMPLETED_STAGE:{st!r}")
+            else:
+                normalized_completed.append(val)
+        else:
+            errors.append(f"P5_UNKNOWN_COMPLETED_STAGE:{st!r}")
+
+    if errors:
+        return False, tuple(errors)
+
+    target_idx = ARKHE_JOB_PROTOCOL_STAGES.index(target.value)
+    expected_prefix = list(ARKHE_JOB_PROTOCOL_STAGES[:target_idx])
+    if normalized_completed != expected_prefix:
+        errors.append(
+            f"P5_STAGE_ORDER_VIOLATION:expected={expected_prefix}:got={normalized_completed}"
+        )
+    return len(errors) == 0, tuple(errors)
+
+
+@runtime_checkable
+class UsfP7StandaloneAppPort(Protocol):
+    """Protocolo estrutural para o Snapshot Canônico de 6 camadas e fronteiras P2P/DePIN."""
+
+    def export_standalone_app_snapshot(
+        self,
+        *,
+        tau_status: AgiTauStatus = AgiTauStatus.HOLD,
+        p2p_boundary_profile: P2pNodeProfile = P2pNodeProfile.BROWSER_NODE,
+        now_utc: str | None = None,
+    ) -> StandaloneAppAgiSnapshot:
+        """Exporta snapshot canônico de 6 camadas do Standalone App AGI selado por JCS SHA-256."""
+        ...
+
+    def evaluate_p2p_boundary(
+        self, request: P2pBoundaryValidationRequest
+    ) -> P2pBoundaryValidationVerdict:
+        """Valida contratos fail-closed P2P (`P0–P8`) com recibo JCS SHA-256."""
+        ...
+
+    def evaluate_depin_job(self, request: DepinJobProtocolRequest) -> DepinJobProtocolVerdict:
+        """Valida execução `ARKHE-JOB-PROTOCOL-v0.1` via `ActionGate` com recibo JCS SHA-256."""
+        ...
+
+
 __all__ = [
     "AGI_ACTION_GATES",
+    "AGI_ACTION_GATE_FAIL_STAGE",
+    "AGI_ACTION_GATE_FUNNEL_STAGES",
+    "AGI_AGITB_SIGNALS_COUNT",
     "AGI_ASI_GOVERNANCE_LEVELS",
     "AGI_ASM_INVARIANTS",
+    "AGI_DPG_S1_STATUS_CODE",
+    "AGI_EPISTEMIC_CLAIM_SEPARATION",
     "AGI_EVAL_AXES",
     "AGI_INV_ARKHE_IDS",
     "AGI_MODEL_REGISTRY_OPERATIONS",
+    "AGI_O06_CHECKLIST_TOTAL",
     "AGI_SEAMS",
+    "AGI_STANDALONE_SIX_LAYERS",
+    "ARKHE_JOB_PROTOCOL_STAGES",
+    "ARKHE_JOB_PROTOCOL_VERSION",
+    "ARKHE_P2P_AEAD_CIPHER",
+    "ARKHE_P2P_CONTENT_HASH",
+    "ARKHE_P2P_SYMMETRIC_NAT_NOTICE",
+    "ARKHE_SDP1_PREFIX",
+    "P2P_BROWSER_FORBIDDEN_TRANSPORTS",
     "USF_P7_AGI_AUTHORITY_NOTICE",
     "USF_P7_AGI_CANONICALIZATION",
     "USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION",
@@ -761,6 +1771,11 @@ __all__ = [
     "USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION",
     "USF_P7_AGI_UI_SECURITY_AUTHORITY",
     "USF_P7_AGI_UI_SECURITY_AUTHORITY_LABEL",
+    "USF_P7_DEPIN_JOB_SCHEMA_VERSION",
+    "USF_P7_P2P_VALIDATION_SCHEMA_VERSION",
+    "USF_P7_STANDALONE_APP_SNAPSHOT_ALLOWED_KEYS",
+    "USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION",
+    "ActionGateFunnelSummary",
     "AgiActionDispatchRequest",
     "AgiActionDispatchVerdict",
     "AgiActionVerdict",
@@ -774,10 +1789,39 @@ __all__ = [
     "AgiExecutionContainmentDomain",
     "AgiGovernanceFederationDomain",
     "AgiTauStatus",
+    "ArkheSdp1Envelope",
+    "AuditCalibrationO06Summary",
+    "BitstringStatusState",
+    "DepinJobProtocolRequest",
+    "DepinJobProtocolVerdict",
+    "DepinJobStage",
+    "DepinJobVerdictCode",
+    "DpgS1FilterSummary",
+    "GovernanceL7L10Summary",
     "ModelRegistryOperation",
     "ModelRegistryPromotionRequest",
     "ModelRegistryPromotionVerdict",
     "ModelRegistryVerdict",
+    "P2pBoundaryValidationRequest",
+    "P2pBoundaryValidationVerdict",
+    "P2pBoundaryVerdictCode",
+    "P2pMandateAdmissionRequest",
+    "P2pNodeProfile",
+    "P2pPeerObservation",
+    "P2pTransportKind",
+    "P2pWorkerStopObservation",
+    "StandaloneAppAgiSnapshot",
+    "StandaloneAppLayerSummary",
     "UsfP7AgiSnapshot",
     "UsfP7AgiStudioPort",
+    "UsfP7StandaloneAppPort",
+    "WorkerContainmentState",
+    "WormGraphNegSummary",
+    "validate_arkhe_sdp1_envelope",
+    "validate_depin_job_protocol_sequence",
+    "validate_p2p_node_transport_boundary",
+    "validate_p2p_p0_admission",
+    "validate_p2p_peers_no_mocks",
+    "validate_tau_authority_gate",
+    "validate_worker_containment_ack_not_stopped",
 ]

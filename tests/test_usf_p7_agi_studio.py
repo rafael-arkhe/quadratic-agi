@@ -30,25 +30,48 @@ for _src in (
 
 from agi_core.langgraph_contract import canonical_json_dumps  # noqa: E402
 from agi_core.usf_p7_agi_contracts import (  # noqa: E402
+    AGI_ACTION_GATE_FAIL_STAGE,
+    AGI_ACTION_GATE_FUNNEL_STAGES,
     AGI_ACTION_GATES,
+    AGI_AGITB_SIGNALS_COUNT,
     AGI_ASI_GOVERNANCE_LEVELS,
     AGI_ASM_INVARIANTS,
+    AGI_DPG_S1_STATUS_CODE,
+    AGI_EPISTEMIC_CLAIM_SEPARATION,
     AGI_EVAL_AXES,
     AGI_INV_ARKHE_IDS,
     AGI_MODEL_REGISTRY_OPERATIONS,
+    AGI_O06_CHECKLIST_TOTAL,
     AGI_SEAMS,
+    AGI_STANDALONE_SIX_LAYERS,
+    ARKHE_JOB_PROTOCOL_VERSION,
     USF_P7_AGI_NORMATIVE_GATES_CANONICAL,
     USF_P7_AGI_SNAPSHOT_SCHEMA_VERSION,
+    USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION,
     AgiActionDispatchRequest,
     AgiActionVerdict,
     AgiContainmentCommandRequest,
     AgiContainmentTarget,
     AgiContainmentVerdict,
     AgiTauStatus,
+    ArkheSdp1Envelope,
+    BitstringStatusState,
+    DepinJobProtocolRequest,
+    DepinJobStage,
+    DepinJobVerdictCode,
     ModelRegistryOperation,
     ModelRegistryPromotionRequest,
     ModelRegistryVerdict,
+    P2pBoundaryValidationRequest,
+    P2pBoundaryVerdictCode,
+    P2pMandateAdmissionRequest,
+    P2pNodeProfile,
+    P2pPeerObservation,
+    P2pTransportKind,
+    P2pWorkerStopObservation,
     UsfP7AgiStudioPort,
+    UsfP7StandaloneAppPort,
+    WorkerContainmentState,
 )
 
 
@@ -585,3 +608,413 @@ def test_preservacao_assert_tcb_isolated_e_isolamento_copilot() -> None:
         check=False,
     )
     assert iso_proc.returncode == 0, iso_proc.stderr
+
+
+def _valid_hex64(seed: str = "arkhe-standalone-p2p") -> str:
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
+def _valid_sig128(seed: str = "arkhe-ed25519-sig") -> str:
+    return hashlib.sha512(seed.encode("utf-8")).hexdigest()
+
+
+def test_standalone_app_snapshot_seis_camadas_tau_e_integridade_jcs(tmp_path: Path) -> None:
+    """Snapshot Canônico Standalone App AGI reúne 6 camadas, tau, DPG S1, WormGraph NEG, G0..G5+G_FAIL, O-06 48/48 e L7–L10."""
+    from agi_core import usf_p7_studio
+
+    adapter = usf_p7_studio.UsfP7StudioAdapter()
+    assert isinstance(adapter, UsfP7StandaloneAppPort)
+
+    # Qualquer tau != VERIFIED deve manter tau_authority_enabled=False e fail_closed_banner_required=True
+    for non_verified in (
+        AgiTauStatus.HOLD,
+        AgiTauStatus.EXPIRED,
+        AgiTauStatus.MISSING,
+        AgiTauStatus.INVALID,
+    ):
+        snap_locked = adapter.export_standalone_app_snapshot(tau_status=non_verified)
+        data = snap_locked.to_dict()
+        assert data["schema_version"] == USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION
+        assert data["tau_status"] == non_verified.value
+        assert data["tau_authority_enabled"] is False
+        assert data["fail_closed_banner_required"] is True
+        assert data["epistemic_claim_separation"] == AGI_EPISTEMIC_CLAIM_SEPARATION
+        assert data["freeze_authorized"] is False
+        assert data["freeze_gate_status"] == "NOT_AUTHORIZED"
+        _assert_four_normative_gates(data["normative_gates"])
+
+    # tau == VERIFIED libera indicador de frescor, preservando Freeze Gate NOT_AUTHORIZED
+    out_file = tmp_path / "standalone_snapshot.json"
+    snap_ok = usf_p7_studio.export_usf_p7_standalone_app_snapshot(
+        tau_status=AgiTauStatus.VERIFIED,
+        p2p_boundary_profile=P2pNodeProfile.NATIVE_FULL_NODE_DAEMON,
+        output_path=out_file,
+    )
+    data_ok = snap_ok.to_dict()
+    assert data_ok["tau_authority_enabled"] is True
+    assert data_ok["fail_closed_banner_required"] is False
+    assert data_ok["freeze_authorized"] is False
+    assert tuple(layer["layer_id"] for layer in data_ok["six_layers"]) == AGI_STANDALONE_SIX_LAYERS
+    assert data_ok["dpg_s1_status"]["status_code"] == AGI_DPG_S1_STATUS_CODE
+    assert data_ok["dpg_s1_status"]["enforced_fail_closed"] is True
+    assert data_ok["wormgraph_neg"]["neg_filter_active"] is True
+    assert tuple(data_ok["action_gate_funnel"]["stages"].keys()) == AGI_ACTION_GATE_FUNNEL_STAGES
+    assert data_ok["action_gate_funnel"]["g_fail_stage"] == AGI_ACTION_GATE_FAIL_STAGE
+    assert data_ok["audit_o06_calibration"]["o06_ratio"] == f"{AGI_O06_CHECKLIST_TOTAL}/48"
+    assert data_ok["audit_o06_calibration"]["agitb_signals_count"] == AGI_AGITB_SIGNALS_COUNT
+    assert data_ok["audit_o06_calibration"]["o05_independent_reproduction_status"]
+    assert data_ok["audit_o06_calibration"]["xu_tgr_drift_status"] == "IN_ENVELOPE_VERIFIED"
+    assert tuple(data_ok["governance_l7_l10"]["governance_levels"]) == AGI_ASI_GOVERNANCE_LEVELS
+    assert data_ok["governance_l7_l10"]["l10_quorum_threshold"] == "4/7"
+
+    # Verificação JCS SHA-256 a partir do arquivo gravado
+    verified = usf_p7_studio.verify_usf_p7_standalone_app_snapshot(out_file)
+    assert verified.jcs_sha256 == snap_ok.jcs_sha256
+
+    # Adulteração no payload ou placeholder uniforme SHA-256 deve falhar fechado
+    tampered = dict(data_ok)
+    tampered["epistemic_claim_separation"] = "Simulação = Autoridade"
+    with pytest.raises(usf_p7_studio.UsfBundleIntegrityError):
+        usf_p7_studio.verify_usf_p7_standalone_app_snapshot(tampered)
+
+    placeholder_tampered = dict(data_ok)
+    placeholder_tampered["jcs_sha256"] = "a" * 64
+    with pytest.raises(usf_p7_studio.UsfBundleIntegrityError):
+        usf_p7_studio.verify_usf_p7_standalone_app_snapshot(placeholder_tampered)
+
+
+def test_fail_closed_tau_nao_verificado_em_agi_dispatch() -> None:
+    """`evaluate_agi_action_dispatch` rejeita fail-closed sempre que `tau_status != VERIFIED`."""
+    from agi_core.usf_p7_studio import evaluate_agi_action_dispatch
+
+    for bad_tau in (
+        AgiTauStatus.HOLD,
+        AgiTauStatus.EXPIRED,
+        AgiTauStatus.MISSING,
+        AgiTauStatus.INVALID,
+    ):
+        res = evaluate_agi_action_dispatch(
+            AgiActionDispatchRequest(
+                action_id="act-tau-guard",
+                execution_id="exec-tau-guard",
+                action_scope="copilot.reply.draft",
+                safety_budget_cost=1,
+                safety_budget_remaining=10,
+                lgpd_consent_scope="atendimento:leitura",
+                required_consent_scope="atendimento:leitura",
+                gate_g1_passed=True,
+                gate_g2_passed=True,
+                gate_g3_passed=True,
+                gate_g4_passed=True,
+                tau_status=bad_tau,
+            )
+        )
+        assert res.allowed is False
+        assert res.verdict is AgiActionVerdict.REJECTED_INDETERMINATE
+        assert "TAU_NOT_VERIFIED" in res.failed_gates
+
+
+def test_p2p_fronteira_p0_p8_browser_vs_daemon_mandate_sdp1_i11_e_ack_not_stopped() -> None:
+    """Valida todos os controles fail-closed P2P P0–P8 (Browser Node, Mandate/Bitstring, arkhe-sdp1, I-11, ACK != STOPPED)."""
+    from agi_core.usf_p7_studio import evaluate_p2p_boundary_contract
+
+    valid_did = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"
+    now_ns = 1_760_000_050_000_000_000
+    valid_admission = P2pMandateAdmissionRequest(
+        peer_did=valid_did,
+        ed25519_signature_hex=_valid_sig128("p0-sig"),
+        ed25519_signature_verified=True,
+        mandate_id="mandate-001",
+        mandate_issued_at_ns=now_ns - 10_000_000_000,
+        mandate_expires_at_ns=now_ns + 60_000_000_000,
+        now_ns=now_ns,
+        monotonic_seq=2,
+        last_seen_seq=1,
+        bitstring_status=BitstringStatusState.ACTIVE,
+    )
+    valid_sdp1 = ArkheSdp1Envelope(
+        raw_envelope="arkhe-sdp1:eyJ2IjoxLCJ0eXBlIjoib2ZmZXIifQ==",
+        signature_hex=_valid_sig128("sdp1-sig"),
+        signature_verified=True,
+        requested_security_profile="DTLS-SRTP-PQC-HYBRID-v1",
+        negotiated_security_profile="DTLS-SRTP-PQC-HYBRID-v1",
+        silent_downgrade_attempted=False,
+        symmetric_nat_detected=True,
+        relay_fallback_authorized=True,
+    )
+    valid_peer = P2pPeerObservation(
+        peer_id="12D3KooWArkheRealPeer001",
+        source="libp2p_live_dht",
+        is_mock=False,
+        evidence_digest_sha256=_valid_hex64("peer-real-001"),
+    )
+    valid_stop = P2pWorkerStopObservation(
+        worker_id="worker-gpu-01",
+        state=WorkerContainmentState.STOPPED,
+        stop_receipt_sha256=_valid_hex64("stop-receipt-01"),
+    )
+
+    # 1. Caminho válido em Native Full Node / Daemon (Tor + WireGuard permitidos em daemon)
+    res_daemon = evaluate_p2p_boundary_contract(
+        P2pBoundaryValidationRequest(
+            node_profile=P2pNodeProfile.NATIVE_FULL_NODE_DAEMON,
+            requested_transports=(
+                P2pTransportKind.LIBP2P_CIRCUIT_RELAY_V2,
+                P2pTransportKind.TOR_ONION,
+                P2pTransportKind.WIREGUARD,
+            ),
+            tau_status=AgiTauStatus.VERIFIED,
+            admission=valid_admission,
+            sdp1_envelope=valid_sdp1,
+            observed_peers=(valid_peer,),
+            worker_stop_observations=(valid_stop,),
+            require_worker_stopped=True,
+        )
+    )
+    assert res_daemon.allowed is True
+    assert res_daemon.verdict is P2pBoundaryVerdictCode.ALLOWED
+    assert any("SYMMETRIC_NAT_HOLE_PUNCH_LIMIT" in w for w in res_daemon.warnings_pt_br)
+    _assert_four_normative_gates(dict(res_daemon.normative_gates))
+
+    # 2. Browser Node DEVE rejeitar Tor/Onion e WireGuard fail-closed
+    for forbidden in (P2pTransportKind.TOR_ONION, P2pTransportKind.WIREGUARD):
+        res_browser = evaluate_p2p_boundary_contract(
+            P2pBoundaryValidationRequest(
+                node_profile=P2pNodeProfile.BROWSER_NODE,
+                requested_transports=(P2pTransportKind.WEBRTC, forbidden),
+                tau_status=AgiTauStatus.VERIFIED,
+            )
+        )
+        assert res_browser.allowed is False
+        assert res_browser.verdict is P2pBoundaryVerdictCode.REJECTED_BROWSER_TRANSPORT_FORBIDDEN
+        assert f"P3_BROWSER_FORBIDDEN_TRANSPORT:{forbidden.value}" in res_browser.failed_checks
+
+    # 3. P0 rejeita Mandate revogado na W3C Bitstring Status List v1.0 e sequência não monotônica
+    revoked_admission = P2pMandateAdmissionRequest(
+        peer_did=valid_did,
+        ed25519_signature_hex=_valid_sig128("p0-sig"),
+        ed25519_signature_verified=True,
+        mandate_id="mandate-revoked",
+        mandate_issued_at_ns=now_ns - 10_000_000_000,
+        mandate_expires_at_ns=now_ns + 60_000_000_000,
+        now_ns=now_ns,
+        monotonic_seq=1,
+        last_seen_seq=1,
+        bitstring_status=BitstringStatusState.REVOKED,
+    )
+    res_p0 = evaluate_p2p_boundary_contract(
+        P2pBoundaryValidationRequest(
+            node_profile=P2pNodeProfile.BROWSER_NODE,
+            requested_transports=(P2pTransportKind.WEBRTC,),
+            tau_status=AgiTauStatus.VERIFIED,
+            admission=revoked_admission,
+        )
+    )
+    assert res_p0.allowed is False
+    assert res_p0.verdict is P2pBoundaryVerdictCode.REJECTED_P0_ADMISSION_FAILED
+    assert "P0_BITSTRING_STATUS_REVOKED" in res_p0.failed_checks
+    assert "P0_MANDATE_NON_MONOTONIC_SEQ" in res_p0.failed_checks
+
+    # 4. Envelope arkhe-sdp1:... rejeita downgrade silencioso
+    downgraded_sdp = ArkheSdp1Envelope(
+        raw_envelope="arkhe-sdp1:eyJ2IjoxfQ==",
+        signature_hex=_valid_sig128("sdp1-sig"),
+        signature_verified=True,
+        requested_security_profile="DTLS-SRTP-PQC-HYBRID-v1",
+        negotiated_security_profile="PLAIN-RTP-LEGACY",
+        silent_downgrade_attempted=True,
+    )
+    res_sdp = evaluate_p2p_boundary_contract(
+        P2pBoundaryValidationRequest(
+            node_profile=P2pNodeProfile.BROWSER_NODE,
+            requested_transports=(P2pTransportKind.WEBRTC,),
+            tau_status=AgiTauStatus.VERIFIED,
+            sdp1_envelope=downgraded_sdp,
+        )
+    )
+    assert res_sdp.allowed is False
+    assert res_sdp.verdict is P2pBoundaryVerdictCode.REJECTED_SDP1_ENVELOPE_INVALID
+    assert "P2_SDP1_SILENT_DOWNGRADE_FORBIDDEN" in res_sdp.failed_checks
+
+    # 5. Proibição de peers mockados (I-11)
+    mock_peer = P2pPeerObservation(
+        peer_id="mock-peer-01",
+        source="mock",
+        is_mock=True,
+        evidence_digest_sha256="0" * 64,
+    )
+    res_mock = evaluate_p2p_boundary_contract(
+        P2pBoundaryValidationRequest(
+            node_profile=P2pNodeProfile.BROWSER_NODE,
+            requested_transports=(P2pTransportKind.WEBRTC,),
+            tau_status=AgiTauStatus.VERIFIED,
+            observed_peers=(mock_peer,),
+        )
+    )
+    assert res_mock.allowed is False
+    assert res_mock.verdict is P2pBoundaryVerdictCode.REJECTED_MOCK_PEERS_FORBIDDEN
+    assert any("I11_MOCK_PEER_FORBIDDEN" in err for err in res_mock.failed_checks)
+
+    # 6. ACK != STOPPED (worker apenas com ACK_RECEIVED deve falhar fechado)
+    ack_only_worker = P2pWorkerStopObservation(
+        worker_id="worker-gpu-02",
+        state=WorkerContainmentState.ACK_RECEIVED,
+        stop_receipt_sha256=_valid_hex64("ack-only"),
+    )
+    res_ack = evaluate_p2p_boundary_contract(
+        P2pBoundaryValidationRequest(
+            node_profile=P2pNodeProfile.NATIVE_FULL_NODE_DAEMON,
+            requested_transports=(P2pTransportKind.LIBP2P_DCUTR,),
+            tau_status=AgiTauStatus.VERIFIED,
+            worker_stop_observations=(ack_only_worker,),
+            require_worker_stopped=True,
+        )
+    )
+    assert res_ack.allowed is False
+    assert res_ack.verdict is P2pBoundaryVerdictCode.REJECTED_ACK_NOT_STOPPED
+    assert "P8_ACK_NOT_STOPPED:worker-gpu-02" in res_ack.failed_checks
+
+    # 7. tau != VERIFIED rejeita fronteira P2P fail-closed
+    res_tau = evaluate_p2p_boundary_contract(
+        P2pBoundaryValidationRequest(
+            node_profile=P2pNodeProfile.BROWSER_NODE,
+            requested_transports=(P2pTransportKind.WEBRTC,),
+            tau_status=AgiTauStatus.HOLD,
+        )
+    )
+    assert res_tau.allowed is False
+    assert res_tau.verdict is P2pBoundaryVerdictCode.REJECTED_TAU_NOT_VERIFIED
+
+
+def test_depin_arkhe_job_protocol_v01_via_action_gate_fail_closed() -> None:
+    """Valida `ARKHE-JOB-PROTOCOL-v0.1` (`check_address -> call_token -> dispatch`) via ActionGate G0..G5."""
+    from agi_core.usf_p7_studio import evaluate_depin_job_protocol
+
+    all_gates = {stage: True for stage in AGI_ACTION_GATE_FUNNEL_STAGES}
+
+    # Caminho completo válido para dispatch
+    res_ok = evaluate_depin_job_protocol(
+        DepinJobProtocolRequest(
+            job_id="job-depin-001",
+            protocol_version=ARKHE_JOB_PROTOCOL_VERSION,
+            completed_stages=(DepinJobStage.CHECK_ADDRESS, DepinJobStage.CALL_TOKEN),
+            target_stage=DepinJobStage.DISPATCH,
+            tau_status=AgiTauStatus.VERIFIED,
+            action_gates_passed=all_gates,
+            payload_blake3_hex=_valid_hex64("depin-blake3-payload"),
+            independent_result_verified=True,
+        )
+    )
+    assert res_ok.allowed is True
+    assert res_ok.verdict is DepinJobVerdictCode.ALLOWED
+    _assert_four_normative_gates(dict(res_ok.normative_gates))
+
+    # Pular call_token (check_address -> dispatch direto) deve falhar fechado
+    res_skip = evaluate_depin_job_protocol(
+        DepinJobProtocolRequest(
+            job_id="job-depin-002",
+            protocol_version=ARKHE_JOB_PROTOCOL_VERSION,
+            completed_stages=(DepinJobStage.CHECK_ADDRESS,),
+            target_stage=DepinJobStage.DISPATCH,
+            tau_status=AgiTauStatus.VERIFIED,
+            action_gates_passed=all_gates,
+            payload_blake3_hex=_valid_hex64("depin-blake3-payload"),
+            independent_result_verified=True,
+        )
+    )
+    assert res_skip.allowed is False
+    assert res_skip.verdict is DepinJobVerdictCode.REJECTED_INVALID_STAGE_SEQUENCE
+
+    # tau != VERIFIED deve bloquear fail-closed
+    res_tau = evaluate_depin_job_protocol(
+        DepinJobProtocolRequest(
+            job_id="job-depin-003",
+            protocol_version=ARKHE_JOB_PROTOCOL_VERSION,
+            completed_stages=(DepinJobStage.CHECK_ADDRESS, DepinJobStage.CALL_TOKEN),
+            target_stage=DepinJobStage.DISPATCH,
+            tau_status=AgiTauStatus.EXPIRED,
+            action_gates_passed=all_gates,
+            payload_blake3_hex=_valid_hex64("depin-blake3-payload"),
+            independent_result_verified=True,
+        )
+    )
+    assert res_tau.allowed is False
+    assert res_tau.verdict is DepinJobVerdictCode.REJECTED_TAU_NOT_VERIFIED
+
+
+def test_cli_agievm_usf_p7_standalone_e_p2p_depin_sob_python_O(tmp_path: Path) -> None:
+    """Round-trip real dos novos subcomandos `agievm usf-p7` sob `python3 -O`."""
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            [
+                str(REPO_ROOT / "packages" / "agi-core" / "src"),
+                str(REPO_ROOT / "packages" / "agi-n1-stages" / "src"),
+                str(REPO_ROOT / "packages" / "agievm-client" / "src"),
+                str(REPO_ROOT / "tools" / "agievm_verifier" / "src"),
+            ]
+        ),
+    }
+
+    def _run_agievm(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-O", "-m", "agievm_client.cli", "usf-p7", *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    # 1. agi-standalone-snapshot export + --verify
+    snap_path = tmp_path / "standalone_cli_snap.json"
+    p_exp = _run_agievm(
+        ["agi-standalone-snapshot", "--tau-status", "HOLD", "--output", str(snap_path)]
+    )
+    assert p_exp.returncode == 0, p_exp.stderr
+    exp_json = json.loads(p_exp.stdout.strip())
+    assert p_exp.stdout.strip() == canonical_json_dumps(exp_json)
+    assert exp_json["tau_authority_enabled"] is False
+    assert exp_json["fail_closed_banner_required"] is True
+
+    p_ver = _run_agievm(["agi-standalone-snapshot", "--verify", str(snap_path)])
+    assert p_ver.returncode == 0, p_ver.stderr
+    assert json.loads(p_ver.stdout.strip())["verified"] is True
+
+    # 2. agi-p2p-validate rejeitando Tor em Browser Node -> exit code 3
+    p2p_file = tmp_path / "p2p_browser_tor.json"
+    p2p_file.write_text(
+        canonical_json_dumps(
+            {
+                "node_profile": "BROWSER_NODE",
+                "requested_transports": ["WEBRTC", "TOR_ONION"],
+                "tau_status": "VERIFIED",
+            }
+        ),
+        encoding="utf-8",
+    )
+    p_p2p = _run_agievm(["agi-p2p-validate", "--input", str(p2p_file)])
+    assert p_p2p.returncode == 3
+    p2p_json = json.loads(p_p2p.stdout.strip())
+    assert p2p_json["allowed"] is False
+    assert p2p_json["verdict"] == "REJECTED_BROWSER_TRANSPORT_FORBIDDEN"
+
+    # 3. agi-depin-job válido -> exit code 0
+    depin_file = tmp_path / "depin_valid.json"
+    depin_file.write_text(
+        canonical_json_dumps(
+            {
+                "job_id": "job-cli-001",
+                "protocol_version": ARKHE_JOB_PROTOCOL_VERSION,
+                "completed_stages": ["check_address", "call_token"],
+                "target_stage": "dispatch",
+                "tau_status": "VERIFIED",
+                "action_gates_passed": {s: True for s in AGI_ACTION_GATE_FUNNEL_STAGES},
+                "payload_blake3_hex": _valid_hex64("cli-depin-payload"),
+                "independent_result_verified": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    p_depin = _run_agievm(["agi-depin-job", "--input", str(depin_file)])
+    assert p_depin.returncode == 0, p_depin.stderr
+    assert json.loads(p_depin.stdout.strip())["allowed"] is True
