@@ -1375,6 +1375,7 @@ USF_P7_PYTEST_SUITES: tuple[str, ...] = (
     "packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
     "packages/agi-core/tests/test_p9_policy_wasm.py",
     "tests/test_usf_p7_integration_consumers.py",
+    "tests/test_usf_p7_agi_studio.py",
 )
 USF_P7_ISOLATED_TCB_PYTEST_SUITES: tuple[str, ...] = (
     "packages/agi-core/tests/test_receipt_kernel_workload_id.py",
@@ -1531,6 +1532,19 @@ def test_usf_p7_suites_isolated_in_makefile_and_ci_python() -> None:
     assert ci_usf_groups == USF_P7_EXPECTED_PYTEST_GROUPS, (
         "Job `test-usf-p7` em `.github/workflows/ci-python.yml` deve executar exatamente "
         f"os grupos USF P7 e TCB isolado {USF_P7_EXPECTED_PYTEST_GROUPS}, obtido: {ci_usf_invocations}"
+    )
+
+    # 4. Contrato explícito de `web3` nas dependências `dev` de `pyproject.toml` para `cli_agievm` em `test_usf_p7_agi_studio.py`
+    pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    opt_dev = pyproject_data.get("project", {}).get("optional-dependencies", {}).get("dev", [])
+    group_dev = pyproject_data.get("dependency-groups", {}).get("dev", [])
+    assert any(isinstance(dep, str) and dep.startswith("web3") for dep in opt_dev), (
+        "`[project.optional-dependencies].dev` em `pyproject.toml` deve declarar explicitamente `web3` "
+        f"para os testes `cli_agievm` de `tests/test_usf_p7_agi_studio.py`, obtido: {opt_dev!r}"
+    )
+    assert any(isinstance(dep, str) and dep.startswith("web3") for dep in group_dev), (
+        "`[dependency-groups].dev` em `pyproject.toml` deve declarar explicitamente `web3` "
+        f"para os testes `cli_agievm` de `tests/test_usf_p7_agi_studio.py`, obtido: {group_dev!r}"
     )
 
 
