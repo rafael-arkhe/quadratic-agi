@@ -2,17 +2,20 @@ use crate::service::DaemonService;
 use arkhe_jules_core::{DaemonRequest, DaemonResponse, MAX_IPC_FRAME_BYTES};
 use std::collections::HashSet;
 use std::future::Future;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+/// Maximum number of concurrent IPC client connections permitted by the daemon.
+pub const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 64;
 
 /// Default graceful shutdown drain timeout for active IPC tasks and background reconciliation.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,6 +34,10 @@ pub enum IpcError {
     Timeout,
     #[error("IPC JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("FAIL_CLOSED: unsafe Unix socket path: {0}")]
+    UnsafeSocketPath(String),
+    #[error("FAIL_CLOSED: IPC connection limit ({max_connections}) exceeded")]
+    ConnectionLimitExceeded { max_connections: usize },
 }
 
 /// Configuration for the daemon's Unix socket server lifecycle.
@@ -42,6 +49,8 @@ pub struct ServerConfig {
     pub shutdown_timeout: Duration,
     /// Maximum allowed IPC frame payload size in bytes.
     pub max_frame_bytes: usize,
+    /// Maximum concurrent IPC client connections allowed before fail-closed saturation rejection.
+    pub max_concurrent_connections: usize,
     /// Whether to run an asynchronous startup reconciliation pass after the server begins listening.
     pub run_startup_reconciliation: bool,
     /// Optional interval for periodic background reconciliation passes.
@@ -54,6 +63,7 @@ impl Default for ServerConfig {
             socket_path: None,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             max_frame_bytes: MAX_IPC_FRAME_BYTES,
+            max_concurrent_connections: MAX_CONCURRENT_IPC_CONNECTIONS,
             run_startup_reconciliation: true,
             reconciliation_interval: None,
         }
@@ -139,18 +149,112 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Binds a Unix domain socket with restrictive `0o600` file permissions.
+/// Binds a Unix domain socket with restrictive `0o600` file permissions inside a
+/// verified `0o700` parent directory owned by the current UID, refusing symlinks
+/// and non-socket paths fail-closed without a TOCTOU exposure window for other UIDs.
 pub fn bind_restricted_unix_listener(socket_path: &Path) -> Result<UnixListener, IpcError> {
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+    let parent = socket_path.parent().ok_or_else(|| {
+        IpcError::UnsafeSocketPath(format!(
+            "socket path {} must have a dedicated parent directory",
+            socket_path.display()
+        ))
+    })?;
+    if parent.as_os_str().is_empty() {
+        return Err(IpcError::UnsafeSocketPath(format!(
+            "socket path {} must have a non-empty parent directory",
+            socket_path.display()
+        )));
+    }
+
+    match std::fs::symlink_metadata(parent) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
         }
+        Err(err) => return Err(IpcError::Io(err)),
     }
-    if socket_path.exists() {
-        std::fs::remove_file(socket_path)?;
+
+    let current_uid = std::fs::metadata("/proc/self")?.uid();
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    if parent_meta.file_type().is_symlink() {
+        return Err(IpcError::UnsafeSocketPath(format!(
+            "socket parent directory {} must not be a symlink",
+            parent.display()
+        )));
     }
+    if !parent_meta.file_type().is_dir() {
+        return Err(IpcError::UnsafeSocketPath(format!(
+            "socket parent path {} is not a directory",
+            parent.display()
+        )));
+    }
+    if parent_meta.uid() != current_uid {
+        return Err(IpcError::UnsafeSocketPath(format!(
+            "socket parent directory {} is owned by UID {}, expected UID {current_uid}",
+            parent.display(),
+            parent_meta.uid()
+        )));
+    }
+
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+
+    let verified_parent = std::fs::symlink_metadata(parent)?;
+    if verified_parent.file_type().is_symlink()
+        || !verified_parent.file_type().is_dir()
+        || verified_parent.uid() != current_uid
+        || (verified_parent.permissions().mode() & 0o077) != 0
+    {
+        return Err(IpcError::UnsafeSocketPath(format!(
+            "socket parent directory {} failed 0o700 security verification (mode={:o})",
+            parent.display(),
+            verified_parent.permissions().mode() & 0o777
+        )));
+    }
+
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(IpcError::UnsafeSocketPath(format!(
+                    "refusing to bind over symlink {}",
+                    socket_path.display()
+                )));
+            }
+            if !meta.file_type().is_socket() {
+                return Err(IpcError::UnsafeSocketPath(format!(
+                    "refusing to unlink non-socket path {}",
+                    socket_path.display()
+                )));
+            }
+            std::fs::remove_file(socket_path)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(IpcError::Io(err)),
+    }
+
+    // Parent directory is already verified 0o700 and owned by current_uid, eliminating
+    // any TOCTOU window for other UIDs between bind() and set_permissions(0o600).
     let listener = UnixListener::bind(socket_path)?;
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    if let Err(err) = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+    {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(IpcError::Io(err));
+    }
+
+    let bound_meta = std::fs::symlink_metadata(socket_path)?;
+    if bound_meta.file_type().is_symlink()
+        || !bound_meta.file_type().is_socket()
+        || (bound_meta.permissions().mode() & 0o777) != 0o600
+    {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(IpcError::UnsafeSocketPath(format!(
+            "bound Unix socket {} failed post-bind 0o600 verification",
+            socket_path.display()
+        )));
+    }
+
     Ok(listener)
 }
 
@@ -330,12 +434,36 @@ pub async fn run_unix_server_with_shutdown<F>(
 where
     F: Future<Output = ()>,
 {
+    run_unix_server_with_shutdown_and_limit(
+        listener,
+        service,
+        auth,
+        shutdown,
+        shutdown_timeout,
+        MAX_CONCURRENT_IPC_CONNECTIONS,
+    )
+    .await
+}
+
+/// Runs the Unix socket accept loop with an explicit maximum concurrent connection limit.
+pub async fn run_unix_server_with_shutdown_and_limit<F>(
+    listener: UnixListener,
+    service: Arc<DaemonService>,
+    auth: Arc<PeerAuthPolicy>,
+    shutdown: F,
+    shutdown_timeout: Duration,
+    max_concurrent_connections: usize,
+) -> Result<(), IpcError>
+where
+    F: Future<Output = ()>,
+{
     let _socket_guard = listener
         .local_addr()
         .ok()
         .and_then(|addr| addr.as_pathname().map(Path::to_path_buf))
         .map(SocketCleanupGuard::capture);
 
+    let connection_semaphore = Arc::new(Semaphore::new(max_concurrent_connections));
     let mut tasks = JoinSet::new();
     tokio::pin!(shutdown);
 
@@ -354,17 +482,53 @@ where
             }
             accept_res = listener.accept() => {
                 match accept_res {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
                         service.heartbeat_lease().beat();
-                        let service = service.clone();
-                        let auth = auth.clone();
-                        tasks.spawn(async move {
-                            if let Err(err) =
-                                serve_connection(stream, service, auth, MAX_IPC_FRAME_BYTES).await
-                            {
-                                tracing::warn!(error = %err, "IPC connection failed");
+                        match connection_semaphore.clone().try_acquire_owned() {
+                            Ok(permit) => {
+                                let service = service.clone();
+                                let auth = auth.clone();
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    if let Err(err) =
+                                        serve_connection(stream, service, auth, MAX_IPC_FRAME_BYTES)
+                                            .await
+                                    {
+                                        tracing::warn!(error = %err, "IPC connection failed");
+                                    }
+                                });
                             }
-                        });
+                            Err(_) => {
+                                tracing::warn!(
+                                    max_concurrent_connections,
+                                    "FAIL_CLOSED: IPC connection limit exceeded; rejecting connection without spawning task"
+                                );
+                                service.metrics().record_ipc_request("saturated", false);
+                                let resp = DaemonResponse::Error {
+                                    code: "ipc_saturated".into(),
+                                    message: IpcError::ConnectionLimitExceeded {
+                                        max_connections: max_concurrent_connections,
+                                    }
+                                    .to_string(),
+                                };
+                                if let Ok(encoded) = serde_json::to_vec(&resp) {
+                                    if let Ok(len) = u32::try_from(encoded.len()) {
+                                        let mut frame = Vec::with_capacity(4 + encoded.len());
+                                        frame.extend_from_slice(&len.to_be_bytes());
+                                        frame.extend_from_slice(&encoded);
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(50),
+                                            async {
+                                                stream.write_all(&frame).await?;
+                                                stream.flush().await
+                                            },
+                                        )
+                                        .await;
+                                    }
+                                }
+                                drop(stream);
+                            }
+                        }
                     }
                     Err(err) => {
                         service.begin_shutdown();

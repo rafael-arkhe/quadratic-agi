@@ -604,6 +604,7 @@ dependencies = [
  "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
  "arkhe-safety-protocol",
+ "arkhe-strict-json",
  "arkhe-telemetry",
  "async-trait",
  "blake3",
