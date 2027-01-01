@@ -20,8 +20,11 @@ pub mod telemetry;
 
 pub use ipc::{
     bind_restricted_unix_listener, check_daemon_health, read_frame, run_unix_server,
-    run_unix_server_with_shutdown, serve_connection, shutdown_signal, write_frame, IpcError,
-    PeerAuthPolicy, SocketCleanupGuard, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+    run_unix_server_with_config, run_unix_server_with_shutdown,
+    run_unix_server_with_shutdown_and_limit, serve_connection, shutdown_signal, write_frame,
+    HardenedUnixIpcError, HardenedUnixServerConfig, IpcError, PeerAuthPolicy, ServerConfig,
+    SocketCleanupGuard, DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS, DEFAULT_SHUTDOWN_TIMEOUT,
+    DEFAULT_SHUTDOWN_TIMEOUT_SECS, MAX_CONCURRENT_IPC_CONNECTIONS,
 };
 pub use journal_actor::{
     AsyncSqliteJournal, JournalActorConfig, JournalRecoveryState, DEFAULT_READER_THREADS,
@@ -59,3 +62,52 @@ pub use shadow_eval::{
     SHADOW_EVAL_DIVERGENCE_CODE,
 };
 pub use telemetry::DaemonMetrics;
+
+/// Carrega e valida `SandboxVerifierConfig` com análise JSON estrita AACA-F0.1
+/// (`arkhe_strict_json`), rejeitando chaves duplicadas, colisões Unicode NFC,
+/// profundidade acima de `DEFAULT_MAX_JSON_DEPTH` (32), surrogates inválidos,
+/// tokens remanescentes e campos desconhecidos (`deny_unknown_fields`).
+pub fn load_verifier_config(
+    path: &std::path::Path,
+) -> anyhow::Result<arkhe_jules_verifier::SandboxVerifierConfig> {
+    use anyhow::Context;
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).with_context(|| {
+        format!(
+            "falha ao abrir configuração do verificador em sandbox em {}",
+            path.display()
+        )
+    })?;
+    let mut raw = Vec::new();
+    file.take((arkhe_jules_verifier::MAX_VERIFIER_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .with_context(|| {
+            format!(
+                "falha ao ler configuração do verificador em sandbox em {}",
+                path.display()
+            )
+        })?;
+    if raw.len() > arkhe_jules_verifier::MAX_VERIFIER_CONFIG_BYTES {
+        anyhow::bail!(
+            "FAIL_CLOSED: arquivo de configuração do verificador em {} excede o limite de {} bytes",
+            path.display(),
+            arkhe_jules_verifier::MAX_VERIFIER_CONFIG_BYTES
+        );
+    }
+    let config: arkhe_jules_verifier::SandboxVerifierConfig =
+        arkhe_strict_json::from_slice_strict(&raw, arkhe_strict_json::DEFAULT_MAX_JSON_DEPTH)
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "FAIL_CLOSED: falha ao interpretar JSON estrito F0.1 de SandboxVerifierConfig em {}: {err}",
+                    path.display()
+                )
+            })?;
+    config.validate().map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: configuração do verificador em {} inválida: {err}",
+            path.display()
+        )
+    })?;
+    Ok(config)
+}

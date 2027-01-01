@@ -11,11 +11,14 @@ test-utils = ["test-support", "arkhe-jules-journal/test-utils"]
 [dependencies]
 arkhe-jules-core = { workspace = true }
 arkhe-jules-journal = { workspace = true }
+async-trait = { workspace = true }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

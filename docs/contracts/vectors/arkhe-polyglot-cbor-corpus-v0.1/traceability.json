@@ -2,7 +2,7 @@
   "package_id": "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1",
   "status": "FIXTURE_PACKAGE_DRAFT",
   "ssot_repository": "rafael-arkhe/arkhe-os",
-  "ssot_reference": "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539",
+  "ssot_reference": "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0",
   "aos_cbor_c14n_1_reconciliation": {
     "aos_cp_vectors_path": "rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json",
     "aos_cp_vectors_sha256": "187753cde13f297885bfa87de151adeb5d6142018fbe849489811f43030200d5",
@@ -524,6 +524,8 @@
     {
       "fixture_id": "CBOR-N002",
       "classification": "negative",
+      "subprofile": "AOS-CBOR-C14N-1",
+      "map_key_policy": "int_only",
       "expected_result": "REJECT",
       "expected_error_code": "ERR_CBOR_NON_INTEGER_MAP_KEY",
       "error_layer": "cbor_parser_syntax",

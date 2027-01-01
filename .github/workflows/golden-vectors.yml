@@ -120,3 +120,4 @@ jobs:
           cargo test --locked -p arkhe-crypto --test federated_vectors
           cargo test --locked -p arkhe-rfc0002-attestation --test federated_conformance
           cargo test --locked -p arkhe-rfc0002-attestation --features legacy-empty-ctx-verify
+          cargo test --locked -p arkhe-verify --test strict_json_f01_golden_vectors

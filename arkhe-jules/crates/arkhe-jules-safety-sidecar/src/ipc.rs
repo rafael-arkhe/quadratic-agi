@@ -7,15 +7,19 @@ use arkhe_jules_core::{
     sanitize_w3c_traceparent, ContentHash, GatePhase, LoopbackMetricsBind, LoopbackOtlpEndpoint,
     WorkIntent, MAX_IPC_FRAME_BYTES, SIDECAR_OTLP_ENDPOINT_ENV_VARS,
 };
+pub use arkhe_jules_kernel::uds_ipc::PeerAuthPolicy;
+use arkhe_jules_kernel::uds_ipc::{
+    bind_hardened_unix_listener, run_hardened_unix_server, AuthenticatedUnixPeer,
+    HardenedUnixConnectionHandler, HardenedUnixIpcError, HardenedUnixServerConfig,
+};
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
-use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
+use arkhe_supervisor::{ShutdownToken, UnixIpcLifecycleReport};
 use async_trait::async_trait;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -360,29 +364,6 @@ where
     Ok(())
 }
 
-/// Política de autenticação de peers Unix via `SO_PEERCRED`.
-#[derive(Debug, Clone)]
-pub struct PeerAuthPolicy {
-    allowed_uids: HashSet<u32>,
-}
-
-impl PeerAuthPolicy {
-    pub fn from_uids(uids: impl IntoIterator<Item = u32>) -> Self {
-        Self {
-            allowed_uids: uids.into_iter().collect(),
-        }
-    }
-
-    pub fn current_process_uid() -> Result<Self, std::io::Error> {
-        let uid = std::fs::metadata("/proc/self")?.uid();
-        Ok(Self::from_uids([uid]))
-    }
-
-    pub fn is_allowed(&self, uid: u32) -> bool {
-        self.allowed_uids.contains(&uid)
-    }
-}
-
 async fn read_json_line<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -420,39 +401,16 @@ async fn write_json_line<W: AsyncWrite + Unpin, T: serde::Serialize>(
 }
 
 /// Binds a restricted (`0o600`) Unix domain socket inside a `0o700` parent directory
-/// for the out-of-process safety sidecar. No network sockets are ever opened (CG-7 isolation).
+/// for the out-of-process safety sidecar via `arkhe_jules_kernel::uds_ipc::bind_hardened_unix_listener`.
+/// No network sockets are ever opened (CG-7 isolation).
 pub fn bind_sidecar_unix_listener(socket_path: &Path) -> Result<UnixListener, SidecarError> {
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if !parent.exists() {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
-            }
-            let current_uid = std::fs::metadata("/proc/self")?.uid();
-            if std::fs::metadata(parent)?.uid() == current_uid {
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-            }
-            let mode = std::fs::metadata(parent)?.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                return Err(SidecarError::Io(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "sidecar socket parent directory {} has insecure permissions {:o} (expected 0o700)",
-                        parent.display(),
-                        mode
-                    ),
-                )));
-            }
-        }
-    }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-    let listener = UnixListener::bind(socket_path)?;
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    bind_hardened_unix_listener(socket_path).map_err(|err| match err {
+        HardenedUnixIpcError::Io(io_err) => SidecarError::Io(io_err),
+        other => SidecarError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            other.to_string(),
+        )),
+    })
 }
 
 /// Constrói o `HealthRegistry` padrão do sidecar semântico (somente IPC Unix, sem TCP).
@@ -468,31 +426,12 @@ pub fn build_sidecar_health_registry(sidecar: &Arc<SafetyPlaneSidecar>) -> Healt
         }))
 }
 
-async fn handle_sidecar_connection(
+async fn handle_authenticated_sidecar_connection(
     mut stream: UnixStream,
     sidecar: Arc<SafetyPlaneSidecar>,
     health: Arc<HealthRegistry>,
-    peer_auth: Arc<PeerAuthPolicy>,
-    eval_semaphore: Arc<Semaphore>,
     io_timeout: Duration,
 ) {
-    let cred = match stream.peer_cred() {
-        Ok(cred) => cred,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to read SO_PEERCRED for sidecar IPC peer");
-            return;
-        }
-    };
-    let peer_uid = cred.uid();
-    if !peer_auth.is_allowed(peer_uid) {
-        tracing::warn!(
-            peer_uid,
-            peer_pid = ?cred.pid(),
-            "rejected unauthorized sidecar IPC peer"
-        );
-        return;
-    }
-
     let req_line = match read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, io_timeout).await {
         Ok(line) => line,
         Err(_) => return,
@@ -527,23 +466,6 @@ async fn handle_sidecar_connection(
 
             async move {
                 let started = Instant::now();
-                let permit =
-                    match tokio::time::timeout(io_timeout, eval_semaphore.acquire_owned()).await {
-                        Ok(Ok(permit)) => permit,
-                        Ok(Err(err)) => {
-                            metrics.record_decision_error(started.elapsed());
-                            tracing::error!(error = %err, "sidecar evaluation semaphore closed");
-                            return;
-                        }
-                        Err(_) => {
-                            metrics.record_decision_error(started.elapsed());
-                            tracing::error!(
-                                timeout_ms = io_timeout.as_millis() as u64,
-                                "timed out waiting for sidecar evaluation semaphore permit"
-                            );
-                            return;
-                        }
-                    };
                 let resp = match sidecar.evaluate_request_blocking(eval_req).await {
                     Ok(resp) => {
                         metrics.record_decision(&resp, started.elapsed());
@@ -565,12 +487,34 @@ async fn handle_sidecar_connection(
                         return;
                     }
                 };
-                drop(permit);
                 let _ = write_json_line(&mut stream, &resp, MAX_IPC_FRAME_BYTES, io_timeout).await;
             }
             .instrument(eval_span)
             .await;
         }
+    }
+}
+
+struct SidecarIpcHandler {
+    sidecar: Arc<SafetyPlaneSidecar>,
+    health: Arc<HealthRegistry>,
+    draining: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl HardenedUnixConnectionHandler for SidecarIpcHandler {
+    async fn handle(&self, stream: UnixStream, _peer: AuthenticatedUnixPeer, io_timeout: Duration) {
+        handle_authenticated_sidecar_connection(
+            stream,
+            Arc::clone(&self.sidecar),
+            Arc::clone(&self.health),
+            io_timeout,
+        )
+        .await;
+    }
+
+    fn on_shutdown_start(&self) {
+        self.draining.store(true, Ordering::SeqCst);
     }
 }
 
@@ -583,32 +527,34 @@ async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
     eval_semaphore: Arc<Semaphore>,
     io_timeout: Duration,
 ) -> Result<UnixIpcLifecycleReport, SidecarError> {
-    let health = build_sidecar_health_registry(&sidecar);
-    let report = serve_unix_ipc_with_lifecycle(
-        listener,
-        health,
-        shutdown,
-        drain_timeout,
-        move |stream, health| {
-            let sidecar = Arc::clone(&sidecar);
-            let peer_auth = Arc::clone(&peer_auth);
-            let eval_semaphore = Arc::clone(&eval_semaphore);
-            async move {
-                handle_sidecar_connection(
-                    stream,
-                    sidecar,
-                    health,
-                    peer_auth,
-                    eval_semaphore,
-                    io_timeout,
-                )
-                .await;
-            }
-        },
-        || async {},
-    )
-    .await?;
-    Ok(report)
+    let draining = Arc::new(AtomicBool::new(false));
+    let draining_check = Arc::clone(&draining);
+    let shutdown_check = shutdown.clone();
+    let mut health = build_sidecar_health_registry(&sidecar);
+    health.register(SyncHealthCheck::new("lifecycle", move || {
+        !draining_check.load(Ordering::SeqCst) && !shutdown_check.is_cancelled()
+    }));
+
+    let config = HardenedUnixServerConfig::new("arkhe-jules-safety-sidecar", peer_auth)
+        .with_semaphore(eval_semaphore)
+        .with_io_timeout(io_timeout)
+        .with_drain_timeout(drain_timeout)
+        .with_backpressure_on_saturation(true);
+    let handler = Arc::new(SidecarIpcHandler {
+        sidecar,
+        health: Arc::new(health),
+        draining,
+    });
+    let report = run_hardened_unix_server(listener, config, handler, shutdown.cancelled())
+        .await
+        .map_err(|err| match err {
+            HardenedUnixIpcError::Io(io_err) => SidecarError::Io(io_err),
+            other => SidecarError::Io(std::io::Error::other(other.to_string())),
+        })?;
+    Ok(UnixIpcLifecycleReport {
+        drained_cleanly: report.drained_cleanly,
+        aborted_tasks: report.aborted_tasks,
+    })
 }
 
 #[cfg(test)]
