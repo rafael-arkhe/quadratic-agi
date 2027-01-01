@@ -24,7 +24,7 @@ test: compile
 
 test-usf-p7:
 	PYTHONPATH="packages/agi-core/src:packages/agi-n1-stages/src:packages/agievm-client/src:tools/agievm_verifier/src:." \
-		uv run --frozen --no-sync pytest packages/agi-core/tests/test_usf_p7_studio.py packages/agi-core/tests/test_econ_isolation_fc07.py packages/agi-core/tests/test_p9_policy_wasm.py tests/test_usf_p7_integration_consumers.py -v
+		uv run --frozen --no-sync pytest packages/agi-core/tests/test_usf_p7_studio.py packages/agi-core/tests/test_econ_isolation_fc07.py packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py packages/agi-core/tests/test_p9_policy_wasm.py tests/test_usf_p7_integration_consumers.py -v
 	PYTHONPATH="packages/agi-core/src:." \
 		uv run --frozen --no-sync pytest packages/agi-core/tests/test_receipt_kernel_workload_id.py -v
 
