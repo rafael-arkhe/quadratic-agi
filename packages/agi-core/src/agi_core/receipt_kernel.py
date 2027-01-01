@@ -40,6 +40,8 @@ EFFECT_LEDGER_TRANSITION_DOMAIN: bytes = b"ARKHE:EFFECT_LEDGER:TRANSITION:v1\x00
 class EffectLedgerError(ValueError):
     """Erro determinístico fail-closed do contrato canônico do Effect Ledger."""
 
+    p2_code: str = "LEDGER_PERSISTENCE_FAILURE"
+
 
 class EffectLedgerState(StrEnum):
     """Estados canônicos do ciclo de vida do Effect Ledger compartilhados entre Rust e Python."""

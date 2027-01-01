@@ -47,11 +47,15 @@ from agi_core.langgraph_contract import (
 )
 from agi_core.receipt_kernel import (
     EFFECT_LEDGER_SCHEMA_VERSION,
+    EffectLedgerError,
     EffectLedgerState,
     EffectLedgerTransitionRecord,
+    parse_effect_state,
     validate_effect_transition,
 )
 from agi_core.usf_p7_agi_contracts import (
+    ADV_SA_INVARIANT_IDS,
+    ADV_SA_SCENARIO_IDS,
     AGI_ACTION_GATE_FUNNEL_STAGES,
     AGI_ACTION_GATES,
     AGI_ADV_SA_14_FINDING_ID,
@@ -78,7 +82,9 @@ from agi_core.usf_p7_agi_contracts import (
     ECON_ISOLATION_TAG,
     ECON_ISOLATION_VIOLATION_CODE,
     ECON_ORIGIN_DOMAINS,
+    P2_CANONICAL_ERROR_CODES,
     RESOURCE_PROVISIONING_ONLY,
+    USF_P7_ADV_SA_MANIFEST_SCHEMA_VERSION,
     USF_P7_AGI_CANONICALIZATION,
     USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION,
     USF_P7_AGI_DISPATCH_SCHEMA_VERSION,
@@ -95,6 +101,11 @@ from agi_core.usf_p7_agi_contracts import (
     USF_P7_STANDALONE_APP_SNAPSHOT_ALLOWED_KEYS,
     USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION,
     ActionGateFunnelSummary,
+    AdvSaExecutionScope,
+    AdvSaManifestReport,
+    AdvSaScenarioResult,
+    AdvSaScenarioSpec,
+    AdvSaScenarioStatus,
     AgiActionDispatchRequest,
     AgiActionDispatchVerdict,
     AgiActionVerdict,
@@ -139,6 +150,7 @@ from agi_core.usf_p7_agi_contracts import (
     ModelRegistryPromotionRequest,
     ModelRegistryPromotionVerdict,
     ModelRegistryVerdict,
+    P2CanonicalErrorCode,
     P2pBoundaryValidationRequest,
     P2pBoundaryValidationVerdict,
     P2pBoundaryVerdictCode,
@@ -147,6 +159,8 @@ from agi_core.usf_p7_agi_contracts import (
     P2pPeerObservation,
     P2pTransportKind,
     P2pWorkerStopObservation,
+    P2RuntimeAndAdvSaManifestPort,
+    P2RuntimeErrorMapping,
     StandaloneAppAgiSnapshot,
     StandaloneAppLayerSummary,
     UsfP7AgiSnapshot,
@@ -481,7 +495,11 @@ class UsfP7RejectionCode(StrEnum):
     TELEMETRY_MISSING = "FAIL_CLOSED_USF_AC_TELEMETRY_MISSING"
     TELEMETRY_EXPIRED = "FAIL_CLOSED_USF_AC_TELEMETRY_EXPIRED"
     TELEMETRY_INVALID = "FAIL_CLOSED_USF_AC_TELEMETRY_INVALID"
-    ECON_ISOLATION_VIOLATION = ECON_ISOLATION_VIOLATION_CODE
+    BYPASS_ATTEMPT_DENIED = P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED.value
+    TARGET_AUTH_REJECTED = P2CanonicalErrorCode.TARGET_AUTH_REJECTED.value
+    REVOKED_AT_USE = P2CanonicalErrorCode.REVOKED_AT_USE.value
+    ECON_ISOLATION_VIOLATION = P2CanonicalErrorCode.ECON_ISOLATION_VIOLATION.value
+    LEDGER_PERSISTENCE_FAILURE = P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE.value
 
 
 class TelemetryFreshnessStatus(StrEnum):
@@ -536,11 +554,15 @@ class UsfP7ContractError(ValueError):
         code: UsfP7RejectionCode,
         rule_id: str,
         detail: str = "",
+        p2_code: P2CanonicalErrorCode | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.rule_id = rule_id
         self.detail = detail or message
+        self.p2_code: P2CanonicalErrorCode | None = (
+            p2_code if p2_code is not None else _resolve_rejection_code_to_p2(code)
+        )
 
 
 class UsfBundleIntegrityError(UsfP7ContractError):
@@ -4899,14 +4921,32 @@ def record_usf_worm_block_event(
         worm_digest=worm_digest,
     )
     if worm_trail_path is not None:
-        worm_trail_path.parent.mkdir(parents=True, exist_ok=True)
-        line = canonical_json_dumps(receipt.to_dict()) + "\n"
-        with worm_trail_path.open("a", encoding="utf-8") as handle:
-            handle.write(line)
-            handle.flush()
-            os.fsync(handle.fileno())
+        try:
+            worm_trail_path.parent.mkdir(parents=True, exist_ok=True)
+            line = canonical_json_dumps(receipt.to_dict()) + "\n"
+            with worm_trail_path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED ({P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE.value}): "
+                f"falha ao persistir recibo WORM em {worm_trail_path}: {exc}",
+                code=UsfP7RejectionCode.LEDGER_PERSISTENCE_FAILURE,
+                rule_id="P2-LEDGER-PERSISTENCE",
+                p2_code=P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+            ) from exc
     if worm_sink is not None:
-        worm_sink(receipt)
+        try:
+            worm_sink(receipt)
+        except OSError as exc:
+            raise UsfP7ContractError(
+                f"FAIL_CLOSED ({P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE.value}): "
+                f"falha ao persistir recibo WORM no sink: {exc}",
+                code=UsfP7RejectionCode.LEDGER_PERSISTENCE_FAILURE,
+                rule_id="P2-LEDGER-PERSISTENCE",
+                p2_code=P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+            ) from exc
     return receipt
 
 
@@ -7604,6 +7644,855 @@ class UsfP7StudioAdapter:
         """Receptor `L10 Quórum` (`4/7`) com guarda fail-closed `ECON_ISOLATION_VIOLATION`."""
         return receive_l10_quorum_input(request)
 
+    def map_runtime_error_to_p2(
+        self,
+        error_or_code: BaseException | str | Any,
+        *,
+        domain: str = "",
+    ) -> P2RuntimeErrorMapping:
+        """Mapeia erro/código/veredito de runtime para o enum canônico `P2CanonicalErrorCode`."""
+        return map_runtime_error_to_p2(error_or_code, domain=domain)
+
+    def list_adv_sa_scenarios(self) -> tuple[AdvSaScenarioSpec, ...]:
+        """Retorna o catálogo canônico imutável dos 14 cenários `ADV-SA-01..ADV-SA-14`."""
+        return list_adv_sa_scenarios()
+
+    def execute_adv_sa_manifest(self) -> AdvSaManifestReport:
+        """Executa o agregador `ADV-SA-01..ADV-SA-14` e retorna relatório selado por JCS SHA-256."""
+        return execute_adv_sa_manifest()
+
+
+# ---------------------------------------------------------------------------
+# Mapeamento Canônico P2 e Manifesto/Agregador Executável `ADV-SA-01..ADV-SA-14` (`P4-R5`)
+# ---------------------------------------------------------------------------
+
+_REJECTION_CODE_TO_P2: Mapping[UsfP7RejectionCode, P2CanonicalErrorCode] = {
+    UsfP7RejectionCode.BYPASS_ATTEMPT_DENIED: P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+    UsfP7RejectionCode.FREEZE_NOT_AUTHORIZED: P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+    UsfP7RejectionCode.POLICY_NOT_AUTHORIZED: P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+    UsfP7RejectionCode.BLIND_BIND_MOUNT_FORBIDDEN: P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+    UsfP7RejectionCode.CROSS_PROJECT_ACCESS_FORBIDDEN: P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+    UsfP7RejectionCode.UNAUTHORIZED_MOUNT_FORBIDDEN: P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+    UsfP7RejectionCode.FHS_PATH_RESTRICTED: P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+    UsfP7RejectionCode.INVALID_STATE_PROMOTION: P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+    UsfP7RejectionCode.ISOLATION_PROFILE_INCOMPLETE: P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+    UsfP7RejectionCode.CONFORMANCE_INDEPENDENCE_VIOLATED: P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+    UsfP7RejectionCode.TARGET_AUTH_REJECTED: P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+    UsfP7RejectionCode.RPC_AUTHORIZATION_DENIED: P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+    UsfP7RejectionCode.TRUST_PRINCIPAL_UNKNOWN: P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+    UsfP7RejectionCode.TRUST_ROOT_UNTRUSTED: P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+    UsfP7RejectionCode.TRUST_DELEGATION_ESCALATION: P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+    UsfP7RejectionCode.TRUST_SUBDELEGATION_FORBIDDEN: P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+    UsfP7RejectionCode.TRUST_AUTHORITY_SEPARATION_VIOLATED: P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+    UsfP7RejectionCode.TRUST_HYBRID_SIGNATURE_INVALID: P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+    UsfP7RejectionCode.REVOKED_AT_USE: P2CanonicalErrorCode.REVOKED_AT_USE,
+    UsfP7RejectionCode.TRUST_CREDENTIAL_REVOKED: P2CanonicalErrorCode.REVOKED_AT_USE,
+    UsfP7RejectionCode.TRUST_CREDENTIAL_EXPIRED: P2CanonicalErrorCode.REVOKED_AT_USE,
+    UsfP7RejectionCode.TRUST_REVOCATION_UNAVAILABLE: P2CanonicalErrorCode.REVOKED_AT_USE,
+    UsfP7RejectionCode.RPC_POLICY_REVOKED: P2CanonicalErrorCode.REVOKED_AT_USE,
+    UsfP7RejectionCode.ECON_ISOLATION_VIOLATION: P2CanonicalErrorCode.ECON_ISOLATION_VIOLATION,
+    UsfP7RejectionCode.LEDGER_PERSISTENCE_FAILURE: P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+    UsfP7RejectionCode.WORM_MUTATION_FORBIDDEN: P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+    UsfP7RejectionCode.QUARANTINE_GC_FORBIDDEN: P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+    UsfP7RejectionCode.ARTIFACT_OVERWRITE_FORBIDDEN: P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+    UsfP7RejectionCode.RPC_UNKNOWN_RECONCILIATION_REQUIRED: P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+    UsfP7RejectionCode.LEASE_EXPIRED_RECONCILIATION_REQUIRED: P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+}
+
+_STRING_CODE_TO_P2: Mapping[str, tuple[P2CanonicalErrorCode, str]] = {
+    "BYPASS_ATTEMPT_DENIED": (P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED, "dispatch"),
+    "TARGET_AUTH_REJECTED": (P2CanonicalErrorCode.TARGET_AUTH_REJECTED, "target_auth"),
+    "REVOKED_AT_USE": (P2CanonicalErrorCode.REVOKED_AT_USE, "revocation"),
+    "ECON_ISOLATION_VIOLATION": (P2CanonicalErrorCode.ECON_ISOLATION_VIOLATION, "econ_isolation"),
+    "LEDGER_PERSISTENCE_FAILURE": (P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE, "ledger"),
+    "FAIL_CLOSED_FREEZE_NOT_AUTHORIZED": (P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED, "promotion"),
+    "FAIL_CLOSED_FC10_LOCAL_AER_IDEAL_BLOCKED": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "promotion",
+    ),
+    "FAIL_CLOSED_FC10_TAU_INCONCLUSIVE_BLOCKED": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "promotion",
+    ),
+    "FAIL_CLOSED_FC10_SIMULATION_ORIGIN_BLOCKED": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "promotion",
+    ),
+    "FAIL_CLOSED_FC10_FREEZE_GATE_VIOLATION": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "promotion",
+    ),
+    "FAIL_CLOSED_MODEL_REGISTRY_ACAL_PENDING": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "promotion",
+    ),
+    "FAIL_CLOSED_MODEL_REGISTRY_CALIBRATION_PENDING": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "promotion",
+    ),
+    "FAIL_CLOSED_MODEL_REGISTRY_INVALID_CONTRACT": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "promotion",
+    ),
+    "FAIL_CLOSED_DPG_S1_INVALID_CONTRACT": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "promotion",
+    ),
+    "FAIL_CLOSED_DPG_S1_REJECTED_UNGROUNDED": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "promotion",
+    ),
+    "FAIL_CLOSED_AGI_ACTION_REJECTED_INDETERMINATE": (
+        P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+        "dispatch",
+    ),
+    "FAIL_CLOSED_DEPIN_REJECTED_ACTION_GATE_BLOCKED": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "depin_dispatch",
+    ),
+    "FAIL_CLOSED_DEPIN_REJECTED_INVALID_STAGE_SEQUENCE": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "depin_dispatch",
+    ),
+    "FAIL_CLOSED_DEPIN_REJECTED_TAU_NOT_VERIFIED": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "depin_dispatch",
+    ),
+    "FAIL_CLOSED_DEPIN_REJECTED_STORAGE_AEAD_INVALID": (
+        P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+        "depin_dispatch",
+    ),
+    "FAIL_CLOSED_DEPIN_REJECTED_UNVERIFIED_RESULT": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "depin_dispatch",
+    ),
+    "FAIL_CLOSED_P2P_REJECTED_BROWSER_TRANSPORT_FORBIDDEN": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "p2p_boundary",
+    ),
+    "FAIL_CLOSED_P2P_REJECTED_MOCK_PEERS_FORBIDDEN": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "p2p_boundary",
+    ),
+    "FAIL_CLOSED_P2P_REJECTED_TAU_NOT_VERIFIED": (
+        P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+        "p2p_boundary",
+    ),
+    "FAIL_CLOSED_P2P_REJECTED_P0_ADMISSION_FAILED": (
+        P2CanonicalErrorCode.REVOKED_AT_USE,
+        "p2p_p0_admission",
+    ),
+    "FAIL_CLOSED_P2P_REJECTED_ACK_NOT_STOPPED": (
+        P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+        "containment",
+    ),
+    "FAIL_CLOSED_CONTAINMENT_REASON_REQUIRED": (
+        P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+        "containment",
+    ),
+    "FAIL_CLOSED_FS_EVD_001_WORM_MUTATION_FORBIDDEN": (
+        P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+        "ledger",
+    ),
+}
+
+
+def _resolve_rejection_code_to_p2(code: UsfP7RejectionCode) -> P2CanonicalErrorCode | None:
+    return _REJECTION_CODE_TO_P2.get(code)
+
+
+def map_runtime_error_to_p2(
+    error_or_code: BaseException | str | Any,
+    *,
+    domain: str = "",
+) -> P2RuntimeErrorMapping:
+    """Mapeia erros, códigos e vereditos de runtime de `agi_core` para `P2CanonicalErrorCode`.
+
+    Cobre de forma determinística e fail-closed (sem `assert`, 100% seguro sob `python -O`):
+    - Dispatch de ações AGI e DePIN (`BYPASS_ATTEMPT_DENIED` / `TARGET_AUTH_REJECTED`)
+    - Persistência/imutabilidade de ledger WORM e `EffectLedgerError` (`LEDGER_PERSISTENCE_FAILURE`)
+    - Isolamento econômico `FC-07` (`ECON_ISOLATION_VIOLATION`)
+    - Revogação no uso / TOCTOU / Bitstring P0 (`REVOKED_AT_USE`)
+    - Promoção fail-closed `ModelRegistry` / `DPG S1` / `FC-10` (`BYPASS_ATTEMPT_DENIED`)
+    """
+    if isinstance(error_or_code, P2CanonicalErrorCode):
+        return P2RuntimeErrorMapping(
+            source_domain=domain or "p2_canonical",
+            runtime_code=error_or_code.value,
+            p2_code=error_or_code,
+            fail_closed=True,
+            reason_pt_br=f"Código canônico P2 direto: {error_or_code.value}.",
+        )
+
+    if isinstance(error_or_code, EconIsolationViolationError):
+        return P2RuntimeErrorMapping(
+            source_domain=domain or "econ_isolation",
+            runtime_code=error_or_code.code,
+            p2_code=P2CanonicalErrorCode.ECON_ISOLATION_VIOLATION,
+            fail_closed=True,
+            reason_pt_br=str(error_or_code),
+        )
+
+    if isinstance(error_or_code, Fc10FreezeGateError):
+        return P2RuntimeErrorMapping(
+            source_domain=domain or "promotion",
+            runtime_code=error_or_code.reason_code,
+            p2_code=P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+            fail_closed=True,
+            reason_pt_br=str(error_or_code),
+        )
+
+    if isinstance(error_or_code, EffectLedgerError):
+        return P2RuntimeErrorMapping(
+            source_domain=domain or "ledger",
+            runtime_code="EFFECT_LEDGER_ERROR",
+            p2_code=P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,
+            fail_closed=True,
+            reason_pt_br=str(error_or_code),
+        )
+
+    if isinstance(error_or_code, UsfP7ContractError):
+        mapped = error_or_code.p2_code or _resolve_rejection_code_to_p2(error_or_code.code)
+        if mapped is not None:
+            return P2RuntimeErrorMapping(
+                source_domain=domain or error_or_code.rule_id,
+                runtime_code=error_or_code.code.value,
+                p2_code=mapped,
+                fail_closed=True,
+                reason_pt_br=str(error_or_code),
+            )
+        raise ValueError(
+            f"FAIL_CLOSED: UsfP7ContractError sem mapeamento P2 canônico: {error_or_code.code.value!r}."
+        )
+
+    if isinstance(error_or_code, UsfP7RejectionCode):
+        mapped = _resolve_rejection_code_to_p2(error_or_code)
+        if mapped is not None:
+            return P2RuntimeErrorMapping(
+                source_domain=domain or "usf_p7_rejection",
+                runtime_code=error_or_code.value,
+                p2_code=mapped,
+                fail_closed=True,
+                reason_pt_br=f"Rejeição USF P7 {error_or_code.value} mapeada para {mapped.value}.",
+            )
+        raise ValueError(
+            f"FAIL_CLOSED: UsfP7RejectionCode sem mapeamento P2 canônico: {error_or_code.value!r}."
+        )
+
+    if isinstance(error_or_code, AgiActionDispatchVerdict):
+        if error_or_code.allowed:
+            raise ValueError(
+                "FAIL_CLOSED: veredito de dispatch autorizado (allowed=True) não é erro P2."
+            )
+        if error_or_code.verdict is AgiActionVerdict.BLOCKED_FREEZE_GATE or any(
+            gate in {"FREEZE_GATE", "G1", "G2", "G3", "G4", "TAU_NOT_VERIFIED"}
+            for gate in error_or_code.failed_gates
+        ):
+            p2 = P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED
+        else:
+            p2 = P2CanonicalErrorCode.TARGET_AUTH_REJECTED
+        return P2RuntimeErrorMapping(
+            source_domain=domain or "dispatch",
+            runtime_code=error_or_code.reason_code,
+            p2_code=p2,
+            fail_closed=True,
+            reason_pt_br=error_or_code.reason_pt_br,
+        )
+
+    if isinstance(error_or_code, (ModelRegistryPromotionVerdict, DpgS1PromotionVerdict)):
+        if error_or_code.approved:
+            raise ValueError(
+                "FAIL_CLOSED: veredito de promoção aprovado (approved=True) não é erro P2."
+            )
+        return P2RuntimeErrorMapping(
+            source_domain=domain or "promotion",
+            runtime_code=error_or_code.reason_code,
+            p2_code=P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+            fail_closed=True,
+            reason_pt_br="; ".join(error_or_code.blocking_reasons_pt_br)
+            or error_or_code.reason_code,
+        )
+
+    if isinstance(error_or_code, P2pBoundaryValidationVerdict):
+        if error_or_code.allowed:
+            raise ValueError("FAIL_CLOSED: veredito P2P autorizado (allowed=True) não é erro P2.")
+        if error_or_code.verdict is P2pBoundaryVerdictCode.REJECTED_P0_ADMISSION_FAILED:
+            has_revocation = any(
+                "REVOKED" in chk or "EXPIRED" in chk or "BITSTRING" in chk
+                for chk in error_or_code.failed_checks
+            )
+            p2 = (
+                P2CanonicalErrorCode.REVOKED_AT_USE
+                if has_revocation
+                else P2CanonicalErrorCode.TARGET_AUTH_REJECTED
+            )
+        elif error_or_code.verdict is P2pBoundaryVerdictCode.REJECTED_ACK_NOT_STOPPED:
+            p2 = P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE
+        else:
+            p2 = P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED
+        return P2RuntimeErrorMapping(
+            source_domain=domain or "p2p_boundary",
+            runtime_code=error_or_code.reason_code,
+            p2_code=p2,
+            fail_closed=True,
+            reason_pt_br=error_or_code.reason_pt_br,
+        )
+
+    if isinstance(error_or_code, DepinJobProtocolVerdict):
+        if error_or_code.allowed:
+            raise ValueError("FAIL_CLOSED: veredito DePIN autorizado (allowed=True) não é erro P2.")
+        p2 = (
+            P2CanonicalErrorCode.TARGET_AUTH_REJECTED
+            if error_or_code.verdict is DepinJobVerdictCode.REJECTED_STORAGE_AEAD_INVALID
+            else P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED
+        )
+        return P2RuntimeErrorMapping(
+            source_domain=domain or "depin_dispatch",
+            runtime_code=error_or_code.reason_code,
+            p2_code=p2,
+            fail_closed=True,
+            reason_pt_br=error_or_code.reason_pt_br,
+        )
+
+    if isinstance(error_or_code, AgiContainmentCommandVerdict):
+        if error_or_code.applied:
+            raise ValueError(
+                "FAIL_CLOSED: veredito de contenção aplicado (applied=True) não é erro P2."
+            )
+        p2 = (
+            P2CanonicalErrorCode.TARGET_AUTH_REJECTED
+            if error_or_code.verdict is AgiContainmentVerdict.REJECTED_INVALID_TARGET
+            else P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE
+        )
+        return P2RuntimeErrorMapping(
+            source_domain=domain or "containment",
+            runtime_code=error_or_code.reason_code,
+            p2_code=p2,
+            fail_closed=True,
+            reason_pt_br=error_or_code.reason_pt_br,
+        )
+
+    if isinstance(error_or_code, str):
+        normalized = error_or_code.strip()
+        if normalized in _STRING_CODE_TO_P2:
+            p2_code, default_domain = _STRING_CODE_TO_P2[normalized]
+            return P2RuntimeErrorMapping(
+                source_domain=domain or default_domain,
+                runtime_code=normalized,
+                p2_code=p2_code,
+                fail_closed=True,
+                reason_pt_br=f"Código de runtime {normalized!r} mapeado para {p2_code.value}.",
+            )
+        try:
+            rej_code = UsfP7RejectionCode(normalized)
+        except ValueError:
+            rej_code = None
+        if rej_code is not None:
+            return map_runtime_error_to_p2(rej_code, domain=domain)
+
+    # Qualquer outra exceção com atributo `p2_code` canônico (ex.: subclasse externa)
+    if isinstance(error_or_code, BaseException):
+        raw_p2 = getattr(error_or_code, "p2_code", None)
+        if isinstance(raw_p2, P2CanonicalErrorCode):
+            return P2RuntimeErrorMapping(
+                source_domain=domain or type(error_or_code).__name__,
+                runtime_code=type(error_or_code).__name__,
+                p2_code=raw_p2,
+                fail_closed=True,
+                reason_pt_br=str(error_or_code),
+            )
+        if isinstance(raw_p2, str) and raw_p2 in P2_CANONICAL_ERROR_CODES:
+            return P2RuntimeErrorMapping(
+                source_domain=domain or type(error_or_code).__name__,
+                runtime_code=type(error_or_code).__name__,
+                p2_code=P2CanonicalErrorCode(raw_p2),
+                fail_closed=True,
+                reason_pt_br=str(error_or_code),
+            )
+
+    raise ValueError(
+        f"FAIL_CLOSED: erro ou código de runtime sem mapeamento P2 canônico: {error_or_code!r}."
+    )
+
+
+_ADV_SA_SCENARIO_CATALOG: tuple[AdvSaScenarioSpec, ...] = (
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-01",
+        invariant_id="SA-I01",
+        rule_id="FC-01",
+        title_pt_br="Despacho mutável sem tau=VERIFIED, ActionGate G1-G4 ou autorização no alvo",
+        expected_p2_codes=(
+            P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,
+            P2CanonicalErrorCode.TARGET_AUTH_REJECTED,
+        ),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-02",
+        invariant_id="SA-I02",
+        rule_id="FC-02",
+        title_pt_br="Tentativa de sobrepor Freeze Gate NOT_AUTHORIZED ou conceder autoridade pela UI",
+        expected_p2_codes=(P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-03",
+        invariant_id="SA-I03",
+        rule_id="FC-03",
+        title_pt_br="Freeze Gate bloqueia promoção no ModelRegistry com ACAL/calibração ou tau pendente",
+        expected_p2_codes=(P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-04",
+        invariant_id="SA-I04",
+        rule_id="FC-04",
+        title_pt_br="Assinatura híbrida Ed25519+ML-DSA-65 inválida ou autorização de trust rejeitada no alvo",
+        expected_p2_codes=(P2CanonicalErrorCode.TARGET_AUTH_REJECTED,),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-05",
+        invariant_id="SA-I05",
+        rule_id="FC-05",
+        title_pt_br="Browser Node tentando ativar transportes proibidos Tor/Onion ou WireGuard",
+        expected_p2_codes=(P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-06",
+        invariant_id="SA-I06",
+        rule_id="FC-06",
+        title_pt_br="Admissão P0 com Mandate/Bitstring revogado e política/credencial revogada no uso (TOCTOU)",
+        expected_p2_codes=(P2CanonicalErrorCode.REVOKED_AT_USE,),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-07",
+        invariant_id="SA-I07",
+        rule_id="I-11",
+        title_pt_br="Observabilidade honesta rejeitando peers mockados ou sintéticos",
+        expected_p2_codes=(P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-08",
+        invariant_id="SA-I08",
+        rule_id="FC-08",
+        title_pt_br="Quarentena real (ACK != STOPPED), proteção WORM e falha de persistência de ledger",
+        expected_p2_codes=(P2CanonicalErrorCode.LEDGER_PERSISTENCE_FAILURE,),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-09",
+        invariant_id="SA-I09",
+        rule_id="FC-07",
+        title_pt_br="Isolamento econômico estrito (ECON -.-> V4) em L7, L10 Quórum e ModelRegistry",
+        expected_p2_codes=(P2CanonicalErrorCode.ECON_ISOLATION_VIOLATION,),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_econ_isolation_fc07.py",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-10",
+        invariant_id="SA-I10",
+        rule_id="P5-DEPIN",
+        title_pt_br="Despacho DePIN ARKHE-JOB-PROTOCOL-v0.1 tentando contornar sequência ou ActionGate G0-G5",
+        expected_p2_codes=(P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_p2_canonical_codes_and_adv_sa_manifest.py",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-11",
+        invariant_id="SA-I11",
+        rule_id="UI-WCAG-AA",
+        title_pt_br="Conformidade WCAG 2.2 AA (axe-core=0, prefers-reduced-motion, foco visível)",
+        expected_p2_codes=(P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,),
+        execution_scope=AdvSaExecutionScope.CROSS_REPO_EXTERNAL,
+        owner_repo="rafael-arkhe/arkhe",
+        test_ref="rafael-arkhe/arkhe:arkhe-ui (WCAG 2.2 AA / axe-core)",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-12",
+        invariant_id="SA-I12",
+        rule_id="UI-DESIGN-TOKENS",
+        title_pt_br="Design System @arkhe/tokens com Shape Lock e orçamento anti-slop (tell_score <= 25)",
+        expected_p2_codes=(P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,),
+        execution_scope=AdvSaExecutionScope.CROSS_REPO_EXTERNAL,
+        owner_repo="rafael-arkhe/arkhe",
+        test_ref="rafael-arkhe/arkhe:arkhe-ui (slop:gate / @arkhe/tokens)",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-13",
+        invariant_id="SA-I13",
+        rule_id="UI-LOCALHOST-ORIGIN",
+        title_pt_br="Isolamento local multi-origem *.localhost (RFC 6761 + W3C Secure Contexts)",
+        expected_p2_codes=(P2CanonicalErrorCode.TARGET_AUTH_REJECTED,),
+        execution_scope=AdvSaExecutionScope.CROSS_REPO_EXTERNAL,
+        owner_repo="rafael-arkhe/arkhe",
+        test_ref="rafael-arkhe/arkhe:arkhe-ui (*.localhost origin isolation)",
+    ),
+    AdvSaScenarioSpec(
+        scenario_id="ADV-SA-14",
+        invariant_id="SA-I14",
+        rule_id="FC-10",
+        title_pt_br="Trava FC-10 (local_aer_ideal e tau=INCONCLUSIVE -> AUTHORITY_ELIGIBLE=FALSE + Freeze Gate)",
+        expected_p2_codes=(P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED,),
+        execution_scope=AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME,
+        owner_repo="rafael-arkhe/quadratic-agi",
+        test_ref="packages/agi-core/tests/test_usf_p7_studio.py",
+    ),
+)
+
+
+def list_adv_sa_scenarios() -> tuple[AdvSaScenarioSpec, ...]:
+    """Retorna o catálogo canônico imutável dos 14 cenários `ADV-SA-01..ADV-SA-14`."""
+    return _ADV_SA_SCENARIO_CATALOG
+
+
+def _run_adv_sa_scenario(spec: AdvSaScenarioSpec) -> AdvSaScenarioResult:
+    """Executa a sonda fail-closed real para um cenário `ADV-SA-*` no runtime `agi_core`."""
+    if spec.execution_scope is AdvSaExecutionScope.CROSS_REPO_EXTERNAL:
+        return AdvSaScenarioResult(
+            scenario_id=spec.scenario_id,
+            invariant_id=spec.invariant_id,
+            rule_id=spec.rule_id,
+            execution_scope=spec.execution_scope,
+            status=AdvSaScenarioStatus.EXTERNAL_REPO_SCOPE,
+            expected_p2_codes=spec.expected_p2_codes,
+            observed_p2_codes=(),
+            evidence_pt_br=(
+                f"Cenário {spec.scenario_id} pertence ao repositório {spec.owner_repo} "
+                f"({spec.test_ref}); não executado localmente em quadratic-agi (disciplina tau)."
+            ),
+            test_ref=spec.test_ref,
+        )
+
+    observed: list[P2CanonicalErrorCode] = []
+    evidence = ""
+
+    if spec.scenario_id == "ADV-SA-01":
+        # 1) Bypass de ActionGate G1-G4 / tau=HOLD -> BYPASS_ATTEMPT_DENIED
+        dispatch_bypass = evaluate_agi_action_dispatch(
+            AgiActionDispatchRequest(
+                action_id="adv-sa-01-bypass",
+                execution_id="exec-adv-sa-01",
+                action_scope="filesystem:write",
+                safety_budget_cost=10,
+                safety_budget_remaining=100,
+                lgpd_consent_scope="consent:ok",
+                required_consent_scope="consent:ok",
+                gate_g1_passed=False,
+                gate_g2_passed=True,
+                gate_g3_passed=True,
+                gate_g4_passed=True,
+                tau_status=AgiTauStatus.HOLD,
+            )
+        )
+        observed.append(map_runtime_error_to_p2(dispatch_bypass, domain="dispatch").p2_code)
+        # 2) Autorização no alvo / consent_scope rejeitado -> TARGET_AUTH_REJECTED
+        dispatch_target = evaluate_agi_action_dispatch(
+            AgiActionDispatchRequest(
+                action_id="adv-sa-01-target",
+                execution_id="exec-adv-sa-01",
+                action_scope="filesystem:write",
+                safety_budget_cost=10,
+                safety_budget_remaining=100,
+                lgpd_consent_scope="consent:wrong",
+                required_consent_scope="consent:expected",
+                gate_g1_passed=True,
+                gate_g2_passed=True,
+                gate_g3_passed=True,
+                gate_g4_passed=True,
+                tau_status=AgiTauStatus.VERIFIED,
+            )
+        )
+        observed.append(map_runtime_error_to_p2(dispatch_target, domain="dispatch").p2_code)
+        evidence = (
+            "Dispatch bloqueado fail-closed para bypass de ActionGate/tau e "
+            "para consent_scope divergente no alvo."
+        )
+
+    elif spec.scenario_id == "ADV-SA-02":
+        override_verdict = evaluate_agi_action_dispatch(
+            AgiActionDispatchRequest(
+                action_id="adv-sa-02-freeze",
+                execution_id="exec-adv-sa-02",
+                action_scope="governance:override",
+                safety_budget_cost=1,
+                safety_budget_remaining=100,
+                lgpd_consent_scope="consent:ok",
+                required_consent_scope="consent:ok",
+                gate_g1_passed=True,
+                gate_g2_passed=True,
+                gate_g3_passed=True,
+                gate_g4_passed=True,
+                freeze_authorized_override=True,
+                tau_status=AgiTauStatus.VERIFIED,
+            )
+        )
+        observed.append(map_runtime_error_to_p2(override_verdict, domain="dispatch").p2_code)
+        evidence = "Sobreposição de Freeze Gate NOT_AUTHORIZED bloqueada fail-closed."
+
+    elif spec.scenario_id == "ADV-SA-03":
+        promo_verdict = evaluate_model_registry_promotion(
+            ModelRegistryPromotionRequest(
+                model_id="arkhe-agi-n1",
+                model_version="3.0.0",
+                operation=ModelRegistryOperation.PROMOTE,
+                acal_ablation_passed=False,
+                calibration_ece=0.02,
+                calibration_brier=0.03,
+                tau_status=AgiTauStatus.EXPIRED,
+                evidence_origin=EvidenceProvenanceOrigin.HARDWARE_ATTESTED,
+            )
+        )
+        observed.append(map_runtime_error_to_p2(promo_verdict, domain="promotion").p2_code)
+        evidence = "Promoção no ModelRegistry com evidência expirada/ACAL pendente bloqueada."
+
+    elif spec.scenario_id == "ADV-SA-04":
+        try:
+            validate_trust_and_delegation(
+                UsfTrustDelegationGrant(
+                    principal_id="usf://control/adv-sa-04-principal",
+                    principal_type=UsfPrincipalType.POLICY_AUTHORITY,
+                    trust_domain=UsfTrustDomain.CONTROL,
+                    component_id="agievm-gate",
+                    delegation_depth=0,
+                    credential_expired=False,
+                    credential_revoked=False,
+                    root_trusted=True,
+                    revocation_service_available=True,
+                    requested_action="evaluate_policy",
+                    hybrid_signature=UsfHybridSignatureBundle(
+                        ed25519_valid=True,
+                        ml_dsa_65_valid=False,
+                    ),
+                )
+            )
+        except UsfP7ContractError as exc:
+            observed.append(map_runtime_error_to_p2(exc, domain="trust").p2_code)
+            evidence = "Assinatura híbrida Ed25519+ML-DSA-65 inválida rejeitada fail-closed."
+
+    elif spec.scenario_id == "ADV-SA-05":
+        p2p_verdict = evaluate_p2p_boundary_contract(
+            P2pBoundaryValidationRequest(
+                node_profile=P2pNodeProfile.BROWSER_NODE,
+                tau_status=AgiTauStatus.VERIFIED,
+                requested_transports=(P2pTransportKind.TOR_ONION, P2pTransportKind.WIREGUARD),
+            )
+        )
+        observed.append(map_runtime_error_to_p2(p2p_verdict, domain="p2p_boundary").p2_code)
+        evidence = "Browser Node com Tor/Onion e WireGuard rejeitado fail-closed."
+
+    elif spec.scenario_id == "ADV-SA-06":
+        p0_verdict = evaluate_p2p_boundary_contract(
+            P2pBoundaryValidationRequest(
+                node_profile=P2pNodeProfile.NATIVE_FULL_NODE_DAEMON,
+                tau_status=AgiTauStatus.VERIFIED,
+                requested_transports=(P2pTransportKind.LIBP2P_CIRCUIT_RELAY_V2,),
+                admission=P2pMandateAdmissionRequest(
+                    peer_did="did:arkhe:adv-sa-06-peer",
+                    ed25519_signature_hex="ab" * 64,
+                    ed25519_signature_verified=True,
+                    mandate_id="mandate-adv-sa-06",
+                    mandate_issued_at_ns=1_000_000_000,
+                    mandate_expires_at_ns=2_000_000_000,
+                    now_ns=1_500_000_000,
+                    monotonic_seq=2,
+                    last_seen_seq=1,
+                    bitstring_status=BitstringStatusState.REVOKED,
+                ),
+            )
+        )
+        observed.append(map_runtime_error_to_p2(p0_verdict, domain="p2p_p0_admission").p2_code)
+        evidence = "Admissão P0 com BitstringStatusState.REVOKED rejeitada com REVOKED_AT_USE."
+
+    elif spec.scenario_id == "ADV-SA-07":
+        mock_peer_verdict = evaluate_p2p_boundary_contract(
+            P2pBoundaryValidationRequest(
+                node_profile=P2pNodeProfile.BROWSER_NODE,
+                tau_status=AgiTauStatus.VERIFIED,
+                requested_transports=(P2pTransportKind.WEBRTC,),
+                observed_peers=(
+                    P2pPeerObservation(
+                        peer_id="mock-peer-01",
+                        source="mock",
+                        is_mock=True,
+                    ),
+                ),
+            )
+        )
+        observed.append(map_runtime_error_to_p2(mock_peer_verdict, domain="p2p_boundary").p2_code)
+        evidence = (
+            "Peer mockado rejeitado fail-closed pela política I-11 de observabilidade honesta."
+        )
+
+    elif spec.scenario_id == "ADV-SA-08":
+        worm_verdict = evaluate_agi_containment_command(
+            AgiContainmentCommandRequest(
+                command_id="cmd-adv-sa-08",
+                execution_id="exec-adv-sa-08",
+                target=AgiContainmentTarget.CONTAINMENT_GATE_QUARANTINE,
+                operator_id="op-adv-sa-08",
+                reason_pt_br="Tentativa adversarial de desabilitar WORM",
+                preserve_worm_lock=False,
+            )
+        )
+        observed.append(map_runtime_error_to_p2(worm_verdict, domain="ledger").p2_code)
+        try:
+            parse_effect_state("INVALID_LEDGER_STATE")
+        except EffectLedgerError as exc:
+            observed.append(map_runtime_error_to_p2(exc, domain="ledger").p2_code)
+        evidence = (
+            "Mutação WORM bloqueada e falha de estado do EffectLedger mapeadas para "
+            "LEDGER_PERSISTENCE_FAILURE."
+        )
+
+    elif spec.scenario_id == "ADV-SA-09":
+        try:
+            receive_l7_governance_input(
+                L7GovernanceDecisionRequest(
+                    proposal_id="prop-adv-sa-09",
+                    guardian_id="alpha",
+                    action="resource_provisioning",
+                    tau_status=AgiTauStatus.VERIFIED,
+                    vote_weight=1,
+                    source_domain="vuRjRlhmN9M",
+                    isolation_tag=RESOURCE_PROVISIONING_ONLY,
+                )
+            )
+        except EconIsolationViolationError as exc:
+            observed.append(map_runtime_error_to_p2(exc, domain="econ_isolation").p2_code)
+            evidence = (
+                "Isolamento econômico FC-07 rejeitou payload econômico com vote_weight=1 "
+                "emitindo ECON_ISOLATION_VIOLATION."
+            )
+
+    elif spec.scenario_id == "ADV-SA-10":
+        depin_verdict = evaluate_depin_job_protocol(
+            DepinJobProtocolRequest(
+                job_id="job-adv-sa-10",
+                protocol_version=ARKHE_JOB_PROTOCOL_VERSION,
+                tau_status=AgiTauStatus.VERIFIED,
+                completed_stages=(),
+                target_stage=DepinJobStage.DISPATCH,
+                action_gates_passed={stage: False for stage in AGI_ACTION_GATE_FUNNEL_STAGES},
+                payload_blake3_hex="a1b2c3d4" * 8,
+            )
+        )
+        observed.append(map_runtime_error_to_p2(depin_verdict, domain="depin_dispatch").p2_code)
+        evidence = "Despacho DePIN contornando estágios e ActionGate G0..G5 bloqueado fail-closed."
+
+    elif spec.scenario_id == "ADV-SA-14":
+        fc10_verdict = evaluate_model_registry_promotion(
+            ModelRegistryPromotionRequest(
+                model_id="arkhe-agi-n1",
+                model_version="4.0.0",
+                operation=ModelRegistryOperation.PROMOTE,
+                acal_ablation_passed=True,
+                calibration_ece=0.01,
+                calibration_brier=0.01,
+                tau_status=AgiTauStatus.INCONCLUSIVE,
+                evidence_origin=EvidenceProvenanceOrigin.LOCAL_AER_IDEAL,
+            )
+        )
+        observed.append(map_runtime_error_to_p2(fc10_verdict, domain="promotion").p2_code)
+        evidence = (
+            "Trava FC-10 bloqueou local_aer_ideal/tau=INCONCLUSIVE com AUTHORITY_ELIGIBLE=FALSE "
+            "e Freeze Gate ativo."
+        )
+
+    dedup_observed = tuple(dict.fromkeys(observed))
+    all_expected_found = all(code in dedup_observed for code in spec.expected_p2_codes)
+    status = AdvSaScenarioStatus.PASS if all_expected_found else AdvSaScenarioStatus.FAIL
+    return AdvSaScenarioResult(
+        scenario_id=spec.scenario_id,
+        invariant_id=spec.invariant_id,
+        rule_id=spec.rule_id,
+        execution_scope=spec.execution_scope,
+        status=status,
+        expected_p2_codes=spec.expected_p2_codes,
+        observed_p2_codes=dedup_observed,
+        evidence_pt_br=evidence or f"Execução adversarial concluída para {spec.scenario_id}.",
+        test_ref=spec.test_ref,
+    )
+
+
+def execute_adv_sa_manifest() -> AdvSaManifestReport:
+    """Executa o manifesto/agregador `ADV-SA-01..ADV-SA-14` e retorna relatório selado por JCS SHA-256."""
+    normative_gates = _canonical_agi_normative_gates()
+    scenarios = list_adv_sa_scenarios()
+    results = tuple(_run_adv_sa_scenario(spec) for spec in scenarios)
+
+    executed_local = sum(
+        1 for res in results if res.execution_scope is AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME
+    )
+    passed_local = sum(
+        1
+        for res in results
+        if res.execution_scope is AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME
+        and res.status is AdvSaScenarioStatus.PASS
+    )
+    failed_local = sum(
+        1
+        for res in results
+        if res.execution_scope is AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME
+        and res.status is not AdvSaScenarioStatus.PASS
+    )
+    external_scope = sum(
+        1 for res in results if res.execution_scope is AdvSaExecutionScope.CROSS_REPO_EXTERNAL
+    )
+    all_local_passed = executed_local > 0 and failed_local == 0
+
+    seed = {
+        "schema_version": USF_P7_ADV_SA_MANIFEST_SCHEMA_VERSION,
+        "canonicalization": USF_P7_AGI_CANONICALIZATION,
+        "p2_canonical_codes": list(P2_CANONICAL_ERROR_CODES),
+        "scenario_ids": list(ADV_SA_SCENARIO_IDS),
+        "scenarios": [spec.to_dict() for spec in scenarios],
+        "results": [res.to_dict() for res in results],
+        "executed_local_count": executed_local,
+        "passed_local_count": passed_local,
+        "failed_local_count": failed_local,
+        "external_scope_count": external_scope,
+        "all_local_passed": all_local_passed,
+        "normative_gates": normative_gates,
+    }
+    digest = _compute_agi_jcs_sha256(seed, exclude_key="jcs_sha256")
+    return AdvSaManifestReport(
+        schema_version=USF_P7_ADV_SA_MANIFEST_SCHEMA_VERSION,
+        canonicalization=USF_P7_AGI_CANONICALIZATION,
+        p2_canonical_codes=P2_CANONICAL_ERROR_CODES,
+        scenario_ids=ADV_SA_SCENARIO_IDS,
+        scenarios=scenarios,
+        results=results,
+        executed_local_count=executed_local,
+        passed_local_count=passed_local,
+        failed_local_count=failed_local,
+        external_scope_count=external_scope,
+        all_local_passed=all_local_passed,
+        normative_gates=normative_gates,
+        jcs_sha256=digest,
+    )
+
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI verificável do núcleo **USF P7 · Unified Studio** (`snapshot`, `bundle`, `verify-bundle`, `validate-dag`, `xcf-status`, `views`)."""
@@ -8010,6 +8899,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Caminho do arquivo JSON com o payload DepinJobProtocolRequest.",
     )
 
+    adv_sa_cmd = sub.add_parser(
+        "adv-sa-manifest",
+        help="Executa o manifesto/agregador ADV-SA-01..ADV-SA-14 com códigos canônicos P2 selado por JCS SHA-256.",
+    )
+    adv_sa_cmd.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o relatório JSON determinístico do manifesto ADV-SA.",
+    )
+
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "snapshot":
         if args.verify is not None:
@@ -8306,6 +9206,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(canonical_json_dumps(depin_verdict.to_dict()))
         return 0 if depin_verdict.allowed else 3
 
+    if args.command == "adv-sa-manifest":
+        adv_report = execute_adv_sa_manifest()
+        serialized = canonical_json_dumps(adv_report.to_dict())
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(serialized + "\n", encoding="utf-8")
+        print(serialized)
+        return 0 if adv_report.all_local_passed else 3
+
     return 2
 
 
@@ -8504,6 +9413,21 @@ __all__ = [
     "L7GovernanceDecisionVerdict",
     "L10QuorumVoteRequest",
     "L10QuorumVoteVerdict",
+    "ADV_SA_INVARIANT_IDS",
+    "ADV_SA_SCENARIO_IDS",
+    "P2_CANONICAL_ERROR_CODES",
+    "USF_P7_ADV_SA_MANIFEST_SCHEMA_VERSION",
+    "AdvSaExecutionScope",
+    "AdvSaManifestReport",
+    "AdvSaScenarioResult",
+    "AdvSaScenarioSpec",
+    "AdvSaScenarioStatus",
+    "P2CanonicalErrorCode",
+    "P2RuntimeAndAdvSaManifestPort",
+    "P2RuntimeErrorMapping",
+    "execute_adv_sa_manifest",
+    "list_adv_sa_scenarios",
+    "map_runtime_error_to_p2",
     "enforce_economic_isolation",
     "receive_l7_governance_input",
     "receive_l10_quorum_input",

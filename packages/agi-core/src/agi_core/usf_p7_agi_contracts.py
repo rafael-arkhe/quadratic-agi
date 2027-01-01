@@ -38,7 +38,11 @@ USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION: str = "arkhe.usf-p7-standalone-ap
 USF_P7_P2P_VALIDATION_SCHEMA_VERSION: str = "arkhe.usf-p7-p2p-validation.v1"
 USF_P7_DEPIN_JOB_SCHEMA_VERSION: str = "arkhe.usf-p7-depin-job-protocol.v1"
 USF_P7_ECON_ISOLATION_SCHEMA_VERSION: str = "arkhe.usf-p7-econ-isolation.v1"
+USF_P7_ADV_SA_MANIFEST_SCHEMA_VERSION: str = "arkhe.standalone-adv-sa-manifest.v1"
 USF_P7_AGI_CANONICALIZATION: str = "RFC8785-JCS"
+
+ADV_SA_SCENARIO_IDS: tuple[str, ...] = tuple(f"ADV-SA-{idx:02d}" for idx in range(1, 15))
+ADV_SA_INVARIANT_IDS: tuple[str, ...] = tuple(f"SA-I{idx:02d}" for idx in range(1, 15))
 
 RESOURCE_PROVISIONING_ONLY: str = "RESOURCE_PROVISIONING_ONLY"
 ECON_ISOLATION_TAG: str = RESOURCE_PROVISIONING_ONLY
@@ -205,6 +209,25 @@ USF_P7_AGI_EVIDENCE_BUNDLE_REQUIRED_KEYS: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 
 
+class P2CanonicalErrorCode(StrEnum):
+    """Códigos canônicos literais de falha fail-closed do contrato P2.
+
+    Fonte normativa: `ARKHE-STANDALONE-FAIL-CLOSED-EXECUTION-CONTRACT-v0.1` (`P4-R5`).
+    Unifica os códigos de rejeição de runtime Python (`packages/agi-core`) entre
+    dispatch, autorização no alvo, revogação no momento do uso, isolamento econômico
+    (`FC-07`) e falha de persistência de ledger/WORM.
+    """
+
+    BYPASS_ATTEMPT_DENIED = "BYPASS_ATTEMPT_DENIED"
+    TARGET_AUTH_REJECTED = "TARGET_AUTH_REJECTED"
+    REVOKED_AT_USE = "REVOKED_AT_USE"
+    ECON_ISOLATION_VIOLATION = "ECON_ISOLATION_VIOLATION"
+    LEDGER_PERSISTENCE_FAILURE = "LEDGER_PERSISTENCE_FAILURE"
+
+
+P2_CANONICAL_ERROR_CODES: tuple[str, ...] = tuple(code.value for code in P2CanonicalErrorCode)
+
+
 class AgiTauStatus(StrEnum):
     """Disciplina epistêmica `tau` para evidências, memória e calibração AGI."""
 
@@ -291,6 +314,7 @@ class Fc10FreezeGateError(ValueError):
         self.authority_eligibility = AuthorityEligibility.FALSE
         self.freeze_gate_active = True
         self.freeze_gate_state = FreezeGateState.ACTIVE_FAIL_CLOSED
+        self.p2_code: P2CanonicalErrorCode = P2CanonicalErrorCode.BYPASS_ATTEMPT_DENIED
 
 
 class AgiActionVerdict(StrEnum):
@@ -2192,6 +2216,7 @@ class EconIsolationViolationError(ValueError):
     """
 
     error_code: str = ECON_ISOLATION_VIOLATION_CODE
+    p2_code: P2CanonicalErrorCode = P2CanonicalErrorCode.ECON_ISOLATION_VIOLATION
     rule_id: str = ECON_ISOLATION_RULE_ID
     effective_vote_weight: int = ECON_EFFECTIVE_VOTE_WEIGHT
 
@@ -2213,6 +2238,7 @@ class EconIsolationViolationError(ValueError):
         super().__init__(normalized_msg)
         self.code: str = ECON_ISOLATION_VIOLATION_CODE
         self.error_code = ECON_ISOLATION_VIOLATION_CODE
+        self.p2_code = P2CanonicalErrorCode.ECON_ISOLATION_VIOLATION
         self.rule_id = rule_id
         self.target: str = target.value if isinstance(target, EconGovernanceTarget) else str(target)
         self.source_domain: str = source_domain
@@ -2498,7 +2524,301 @@ class EconIsolationGuardPort(Protocol):
         ...
 
 
+# ---------------------------------------------------------------------------
+# Contratos de Mapeamento P2 e Manifesto/Agregador Executável `ADV-SA-01..ADV-SA-14` (`P4-R5`)
+# ---------------------------------------------------------------------------
+
+
+class AdvSaExecutionScope(StrEnum):
+    """Escopo de execução de cada cenário adversarial `ADV-SA-01..ADV-SA-14`."""
+
+    QUADRATIC_AGI_RUNTIME = "QUADRATIC_AGI_RUNTIME"
+    CROSS_REPO_EXTERNAL = "CROSS_REPO_EXTERNAL"
+
+
+class AdvSaScenarioStatus(StrEnum):
+    """Estado verificado de cada cenário no agregador executável `ADV-SA-01..ADV-SA-14`."""
+
+    PASS = "PASS"
+    FAIL = "FAIL"
+    EXTERNAL_REPO_SCOPE = "EXTERNAL_REPO_SCOPE"
+    NOT_RUN = "NOT_RUN"
+
+
+@dataclass(frozen=True)
+class P2RuntimeErrorMapping:
+    """Mapeamento determinístico entre um erro/código de runtime e `P2CanonicalErrorCode`."""
+
+    source_domain: str
+    runtime_code: str
+    p2_code: P2CanonicalErrorCode
+    fail_closed: bool = True
+    reason_pt_br: str = ""
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.source_domain, field_name="source_domain")
+        _require_non_empty_str(self.runtime_code, field_name="runtime_code")
+        if not isinstance(self.p2_code, P2CanonicalErrorCode):
+            raise ValueError(
+                f"FAIL_CLOSED: p2_code deve ser instância de P2CanonicalErrorCode, obtido {self.p2_code!r}."
+            )
+        if self.fail_closed is not True:
+            raise ValueError("FAIL_CLOSED: mapeamento P2 deve preservar fail_closed=True.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o mapeamento de erro P2 em dicionário JSON determinístico."""
+        return {
+            "source_domain": self.source_domain,
+            "runtime_code": self.runtime_code,
+            "p2_code": self.p2_code.value,
+            "fail_closed": True,
+            "reason_pt_br": self.reason_pt_br,
+        }
+
+
+@dataclass(frozen=True)
+class AdvSaScenarioSpec:
+    """Especificação canônica de um cenário adversarial `ADV-SA-01..ADV-SA-14`."""
+
+    scenario_id: str
+    invariant_id: str
+    rule_id: str
+    title_pt_br: str
+    expected_p2_codes: tuple[P2CanonicalErrorCode, ...]
+    execution_scope: AdvSaExecutionScope
+    owner_repo: str
+    test_ref: str
+
+    def __post_init__(self) -> None:
+        if self.scenario_id not in ADV_SA_SCENARIO_IDS:
+            raise ValueError(
+                f"FAIL_CLOSED: scenario_id fora da faixa canônica ADV-SA-01..ADV-SA-14: {self.scenario_id!r}."
+            )
+        if self.invariant_id not in ADV_SA_INVARIANT_IDS:
+            raise ValueError(
+                f"FAIL_CLOSED: invariant_id fora da faixa canônica SA-I01..SA-I14: {self.invariant_id!r}."
+            )
+        _require_non_empty_str(self.rule_id, field_name="rule_id")
+        _require_non_empty_str(self.title_pt_br, field_name="title_pt_br")
+        _require_non_empty_str(self.owner_repo, field_name="owner_repo")
+        _require_non_empty_str(self.test_ref, field_name="test_ref")
+        if not isinstance(self.execution_scope, AdvSaExecutionScope):
+            raise ValueError(
+                f"FAIL_CLOSED: execution_scope inválido para {self.scenario_id}: {self.execution_scope!r}."
+            )
+        if not self.expected_p2_codes or any(
+            not isinstance(code, P2CanonicalErrorCode) for code in self.expected_p2_codes
+        ):
+            raise ValueError(
+                f"FAIL_CLOSED: expected_p2_codes deve conter apenas P2CanonicalErrorCode em {self.scenario_id}."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a especificação do cenário adversarial em dicionário JSON."""
+        return {
+            "scenario_id": self.scenario_id,
+            "invariant_id": self.invariant_id,
+            "rule_id": self.rule_id,
+            "title_pt_br": self.title_pt_br,
+            "expected_p2_codes": [code.value for code in self.expected_p2_codes],
+            "execution_scope": self.execution_scope.value,
+            "owner_repo": self.owner_repo,
+            "test_ref": self.test_ref,
+        }
+
+
+@dataclass(frozen=True)
+class AdvSaScenarioResult:
+    """Resultado executável de um cenário `ADV-SA-01..ADV-SA-14` sob disciplina `tau`."""
+
+    scenario_id: str
+    invariant_id: str
+    rule_id: str
+    execution_scope: AdvSaExecutionScope
+    status: AdvSaScenarioStatus
+    expected_p2_codes: tuple[P2CanonicalErrorCode, ...]
+    observed_p2_codes: tuple[P2CanonicalErrorCode, ...]
+    evidence_pt_br: str
+    test_ref: str
+
+    def __post_init__(self) -> None:
+        if self.scenario_id not in ADV_SA_SCENARIO_IDS:
+            raise ValueError(
+                f"FAIL_CLOSED: scenario_id inválido no resultado: {self.scenario_id!r}."
+            )
+        if self.invariant_id not in ADV_SA_INVARIANT_IDS:
+            raise ValueError(
+                f"FAIL_CLOSED: invariant_id inválido no resultado: {self.invariant_id!r}."
+            )
+        _require_non_empty_str(self.rule_id, field_name="rule_id")
+        _require_non_empty_str(self.evidence_pt_br, field_name="evidence_pt_br")
+        _require_non_empty_str(self.test_ref, field_name="test_ref")
+        if not isinstance(self.execution_scope, AdvSaExecutionScope):
+            raise ValueError(f"FAIL_CLOSED: execution_scope inválido: {self.execution_scope!r}.")
+        if not isinstance(self.status, AdvSaScenarioStatus):
+            raise ValueError(f"FAIL_CLOSED: status inválido: {self.status!r}.")
+        if any(not isinstance(code, P2CanonicalErrorCode) for code in self.expected_p2_codes):
+            raise ValueError("FAIL_CLOSED: expected_p2_codes contém valor não canônico.")
+        if any(not isinstance(code, P2CanonicalErrorCode) for code in self.observed_p2_codes):
+            raise ValueError("FAIL_CLOSED: observed_p2_codes contém valor não canônico.")
+        if (
+            self.execution_scope is AdvSaExecutionScope.CROSS_REPO_EXTERNAL
+            and self.status is AdvSaScenarioStatus.PASS
+        ):
+            raise ValueError(
+                f"FAIL_CLOSED: cenário externo {self.scenario_id} não pode fabricar status PASS."
+            )
+        if self.status is AdvSaScenarioStatus.PASS:
+            missing = [
+                code.value for code in self.expected_p2_codes if code not in self.observed_p2_codes
+            ]
+            if missing:
+                raise ValueError(
+                    f"FAIL_CLOSED: cenário {self.scenario_id} marcado PASS sem observar códigos P2 "
+                    f"esperados: {missing!r}."
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado do cenário adversarial em dicionário JSON determinístico."""
+        return {
+            "scenario_id": self.scenario_id,
+            "invariant_id": self.invariant_id,
+            "rule_id": self.rule_id,
+            "execution_scope": self.execution_scope.value,
+            "status": self.status.value,
+            "expected_p2_codes": [code.value for code in self.expected_p2_codes],
+            "observed_p2_codes": [code.value for code in self.observed_p2_codes],
+            "evidence_pt_br": self.evidence_pt_br,
+            "test_ref": self.test_ref,
+        }
+
+
+@dataclass(frozen=True)
+class AdvSaManifestReport:
+    """Relatório selado por JCS SHA-256 do manifesto/agregador executável `ADV-SA-01..ADV-SA-14`."""
+
+    schema_version: str
+    canonicalization: str
+    p2_canonical_codes: tuple[str, ...]
+    scenario_ids: tuple[str, ...]
+    scenarios: tuple[AdvSaScenarioSpec, ...]
+    results: tuple[AdvSaScenarioResult, ...]
+    executed_local_count: int
+    passed_local_count: int
+    failed_local_count: int
+    external_scope_count: int
+    all_local_passed: bool
+    normative_gates: Mapping[str, str]
+    jcs_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.schema_version != USF_P7_ADV_SA_MANIFEST_SCHEMA_VERSION:
+            raise ValueError(
+                f"FAIL_CLOSED: schema_version inválido no manifesto ADV-SA: {self.schema_version!r}."
+            )
+        if self.canonicalization != USF_P7_AGI_CANONICALIZATION:
+            raise ValueError(
+                f"FAIL_CLOSED: canonicalization inválida no manifesto ADV-SA: {self.canonicalization!r}."
+            )
+        if tuple(self.p2_canonical_codes) != P2_CANONICAL_ERROR_CODES:
+            raise ValueError(
+                "FAIL_CLOSED: p2_canonical_codes deve conter exatamente os 5 códigos canônicos P2."
+            )
+        if tuple(self.scenario_ids) != ADV_SA_SCENARIO_IDS:
+            raise ValueError(
+                "FAIL_CLOSED: scenario_ids deve cobrir exatamente ADV-SA-01..ADV-SA-14 em ordem canônica."
+            )
+        if tuple(spec.scenario_id for spec in self.scenarios) != ADV_SA_SCENARIO_IDS:
+            raise ValueError(
+                "FAIL_CLOSED: lista de especificações deve cobrir exatamente ADV-SA-01..ADV-SA-14."
+            )
+        if tuple(res.scenario_id for res in self.results) != ADV_SA_SCENARIO_IDS:
+            raise ValueError(
+                "FAIL_CLOSED: lista de resultados deve cobrir exatamente ADV-SA-01..ADV-SA-14."
+            )
+        expected_local = sum(
+            1
+            for res in self.results
+            if res.execution_scope is AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME
+        )
+        expected_passed = sum(
+            1
+            for res in self.results
+            if res.execution_scope is AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME
+            and res.status is AdvSaScenarioStatus.PASS
+        )
+        expected_failed = sum(
+            1
+            for res in self.results
+            if res.execution_scope is AdvSaExecutionScope.QUADRATIC_AGI_RUNTIME
+            and res.status is not AdvSaScenarioStatus.PASS
+        )
+        expected_external = sum(
+            1
+            for res in self.results
+            if res.execution_scope is AdvSaExecutionScope.CROSS_REPO_EXTERNAL
+        )
+        if (
+            self.executed_local_count != expected_local
+            or self.passed_local_count != expected_passed
+            or self.failed_local_count != expected_failed
+            or self.external_scope_count != expected_external
+            or self.all_local_passed != (expected_local > 0 and expected_failed == 0)
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: contagens agregadas do manifesto ADV-SA inconsistentes com os resultados."
+            )
+        _require_canonical_normative_gates(self.normative_gates)
+        _require_sha256_hex64(
+            self.jcs_sha256,
+            field_name="jcs_sha256",
+            reject_uniform_placeholder=True,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o relatório do manifesto/agregador ADV-SA em dicionário JSON determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "canonicalization": self.canonicalization,
+            "p2_canonical_codes": list(self.p2_canonical_codes),
+            "scenario_ids": list(self.scenario_ids),
+            "scenarios": [spec.to_dict() for spec in self.scenarios],
+            "results": [res.to_dict() for res in self.results],
+            "executed_local_count": self.executed_local_count,
+            "passed_local_count": self.passed_local_count,
+            "failed_local_count": self.failed_local_count,
+            "external_scope_count": self.external_scope_count,
+            "all_local_passed": self.all_local_passed,
+            "normative_gates": dict(self.normative_gates),
+            "jcs_sha256": self.jcs_sha256,
+        }
+
+
+@runtime_checkable
+class P2RuntimeAndAdvSaManifestPort(Protocol):
+    """Protocolo estrutural para mapeamento de erros P2 e agregador executável `ADV-SA-01..ADV-SA-14`."""
+
+    def map_runtime_error_to_p2(
+        self,
+        error_or_code: BaseException | str | Any,
+        *,
+        domain: str = "",
+    ) -> P2RuntimeErrorMapping:
+        """Mapeia erro/código/veredito de runtime para o enum canônico `P2CanonicalErrorCode`."""
+        ...
+
+    def list_adv_sa_scenarios(self) -> tuple[AdvSaScenarioSpec, ...]:
+        """Retorna o catálogo canônico imutável dos 14 cenários `ADV-SA-01..ADV-SA-14`."""
+        ...
+
+    def execute_adv_sa_manifest(self) -> AdvSaManifestReport:
+        """Executa o agregador `ADV-SA-01..ADV-SA-14` e retorna relatório selado por JCS SHA-256."""
+        ...
+
+
 __all__ = [
+    "ADV_SA_INVARIANT_IDS",
+    "ADV_SA_SCENARIO_IDS",
     "AGI_ACTION_GATES",
     "AGI_ACTION_GATE_FAIL_STAGE",
     "AGI_ACTION_GATE_FUNNEL_STAGES",
@@ -2529,8 +2849,10 @@ __all__ = [
     "ECON_ISOLATION_TAG",
     "ECON_ISOLATION_VIOLATION_CODE",
     "ECON_ORIGIN_DOMAINS",
+    "P2_CANONICAL_ERROR_CODES",
     "P2P_BROWSER_FORBIDDEN_TRANSPORTS",
     "RESOURCE_PROVISIONING_ONLY",
+    "USF_P7_ADV_SA_MANIFEST_SCHEMA_VERSION",
     "USF_P7_AGI_AUTHORITY_NOTICE",
     "USF_P7_AGI_CANONICALIZATION",
     "USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION",
@@ -2555,6 +2877,11 @@ __all__ = [
     "USF_P7_STANDALONE_APP_SNAPSHOT_ALLOWED_KEYS",
     "USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION",
     "ActionGateFunnelSummary",
+    "AdvSaExecutionScope",
+    "AdvSaManifestReport",
+    "AdvSaScenarioResult",
+    "AdvSaScenarioSpec",
+    "AdvSaScenarioStatus",
     "AgiActionDispatchRequest",
     "AgiActionDispatchVerdict",
     "AgiActionVerdict",
@@ -2599,6 +2926,9 @@ __all__ = [
     "ModelRegistryPromotionRequest",
     "ModelRegistryPromotionVerdict",
     "ModelRegistryVerdict",
+    "P2CanonicalErrorCode",
+    "P2RuntimeAndAdvSaManifestPort",
+    "P2RuntimeErrorMapping",
     "P2pBoundaryValidationRequest",
     "P2pBoundaryValidationVerdict",
     "P2pBoundaryVerdictCode",
