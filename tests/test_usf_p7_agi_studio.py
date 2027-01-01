@@ -628,6 +628,7 @@ def test_standalone_app_snapshot_seis_camadas_tau_e_integridade_jcs(tmp_path: Pa
     # Qualquer tau != VERIFIED deve manter tau_authority_enabled=False e fail_closed_banner_required=True
     for non_verified in (
         AgiTauStatus.HOLD,
+        AgiTauStatus.INCONCLUSIVE,
         AgiTauStatus.EXPIRED,
         AgiTauStatus.MISSING,
         AgiTauStatus.INVALID,
@@ -689,6 +690,7 @@ def test_fail_closed_tau_nao_verificado_em_agi_dispatch() -> None:
 
     for bad_tau in (
         AgiTauStatus.HOLD,
+        AgiTauStatus.INCONCLUSIVE,
         AgiTauStatus.EXPIRED,
         AgiTauStatus.MISSING,
         AgiTauStatus.INVALID,
