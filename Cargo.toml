@@ -44,17 +44,18 @@ arkhe-jules-safety-sidecar = { path = "arkhe-jules/crates/arkhe-jules-safety-sid
 arkhe-jules-verifier = { path = "arkhe-jules/crates/arkhe-jules-verifier" }
 
 # Dependências git canônicas fixadas
-arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493" }
-arkhe-kernel = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493" }
-arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493" }
-arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493" }
-arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493" }
-arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493", features = ["ipc", "heartbeat"] }
-arkhe-l10n = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493" }
-arkhe-safety-protocol = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493" }
-arkhe-supervisor = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493", features = ["unix-ipc"] }
-arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493" }
-arkhe-federation-proto = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "1a9a56dec01872f504454fa4b984b7f37eca4493", default-features = false, features = ["ring"] }
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3" }
+arkhe-kernel = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3" }
+arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3" }
+arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3" }
+arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3", features = ["ipc", "heartbeat"] }
+arkhe-l10n = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3" }
+arkhe-strict-json = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3" }
+arkhe-safety-protocol = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3" }
+arkhe-supervisor = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3", features = ["unix-ipc"] }
+arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3" }
+arkhe-federation-proto = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "6182cec2129092184e1d110f814b6178bb3439a3", default-features = false, features = ["ring"] }
 arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "7ea333cf8979b47b8e34f4d5206696229d507df3" }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "7ea333cf8979b47b8e34f4d5206696229d507df3", features = ["ml-dsa-65"] }
 arkhe-evidence-client = { git = "https://github.com/rafael-arkhe/arkhe", rev = "7ea333cf8979b47b8e34f4d5206696229d507df3" }
