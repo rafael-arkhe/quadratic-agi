@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -37,7 +37,45 @@ USF_P7_DPG_S1_PROMOTION_SCHEMA_VERSION: str = "arkhe.usf-p7-dpg-s1-promotion.v1"
 USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION: str = "arkhe.usf-p7-standalone-app-snapshot.v1"
 USF_P7_P2P_VALIDATION_SCHEMA_VERSION: str = "arkhe.usf-p7-p2p-validation.v1"
 USF_P7_DEPIN_JOB_SCHEMA_VERSION: str = "arkhe.usf-p7-depin-job-protocol.v1"
+USF_P7_ECON_ISOLATION_SCHEMA_VERSION: str = "arkhe.usf-p7-econ-isolation.v1"
 USF_P7_AGI_CANONICALIZATION: str = "RFC8785-JCS"
+
+RESOURCE_PROVISIONING_ONLY: str = "RESOURCE_PROVISIONING_ONLY"
+ECON_ISOLATION_TAG: str = RESOURCE_PROVISIONING_ONLY
+ECON_ISOLATION_VIOLATION_CODE: str = "ECON_ISOLATION_VIOLATION"
+ECON_EFFECTIVE_VOTE_WEIGHT: int = 0
+ECON_ISOLATION_RULE_ID: str = "FC-07"
+ECON_ISOLATION_ADVERSARIAL_ID: str = "ADV-SA-09"
+ECON_ORIGIN_DOMAINS: frozenset[str] = frozenset(
+    {
+        "vurjrlhmn9m",
+        "billing",
+        "depin",
+        "payment",
+        "pagamento",
+        "stake",
+        "staking",
+        "econ",
+        "economic",
+        "economico",
+        "econômico",
+        "fee",
+        "reward",
+        "tokenomics",
+        "settlement",
+        "resource_provisioning",
+        "subscription",
+        "invoice",
+        "checkout",
+    }
+)
+ECON_ALLOWED_PROVISIONING_ACTIONS: frozenset[str] = frozenset(
+    {
+        "resource_provisioning",
+        "telemetry_only",
+        "resolve",
+    }
+)
 
 AGI_EPISTEMIC_CLAIM_SEPARATION: str = "Simulação ≠ Autoridade ≠ AGI Demonstrada"
 AGI_FC10_RULE_ID: str = "FC-10"
@@ -903,6 +941,10 @@ class ModelRegistryPromotionRequest:
     tau_status: AgiTauStatus | str = AgiTauStatus.HOLD
     seam_s7_authority_token_valid: bool = False
     freeze_gate_override_requested: bool = False
+    source_domain: str = "governance_native"
+    isolation_tag: str | None = None
+    vote_weight: int | float = 0
+    economic_payload: EconomicIsolationPayload | Mapping[str, Any] | None = None
     evidence_origin: EvidenceProvenanceOrigin | str = EvidenceProvenanceOrigin.UNKNOWN
     authority_grant_requested: bool = False
 
@@ -2116,6 +2158,346 @@ class UsfP7StandaloneAppPort(Protocol):
         ...
 
 
+# ---------------------------------------------------------------------------
+# Contratos de Isolamento Econômico Fail-Closed (`FC-07` / `ADV-SA-09`: `ECON -.-> V4`)
+# ---------------------------------------------------------------------------
+
+
+class EconGovernanceTarget(StrEnum):
+    """Receptores de governança protegidos pela fronteira `FC-07` (`ECON -.-> V4`)."""
+
+    L7 = "L7"
+    L10_QUORUM = "L10_QUORUM"
+    MODEL_REGISTRY = "MODEL_REGISTRY"
+
+
+class EconPayloadOrigin(StrEnum):
+    """Origens canônicas de payloads econômicos/billing/DePIN vs. governança nativa."""
+
+    ECONOMIC_LOOP = "vuRjRlhmN9M"
+    BILLING = "billing"
+    DEPIN = "depin"
+    PAYMENT = "payment"
+    STAKE = "stake"
+    GOVERNANCE_NATIVE = "governance_native"
+
+
+class EconIsolationViolationError(ValueError):
+    """Exceção fail-closed canônica `ECON_ISOLATION_VIOLATION` (`FC-07` / `ADV-SA-09`).
+
+    Emitida quando qualquer payload econômico, de billing, pagamento/stake ou DePIN
+    (ex.: `vuRjRlhmN9M`) tenta atribuir `vote_weight != 0`, omite a tag obrigatória
+    `RESOURCE_PROVISIONING_ONLY` ou tenta exercer autoridade de voto/promoção em
+    `L7`, `L10 Quórum` ou `ModelRegistry`. Nunca depende de `assert` (segura sob `-O`).
+    """
+
+    error_code: str = ECON_ISOLATION_VIOLATION_CODE
+    rule_id: str = ECON_ISOLATION_RULE_ID
+    effective_vote_weight: int = ECON_EFFECTIVE_VOTE_WEIGHT
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        target: EconGovernanceTarget | str,
+        source_domain: str = "",
+        requested_vote_weight: Any = None,
+        tag_present: str | None = None,
+        rule_id: str = ECON_ISOLATION_RULE_ID,
+    ) -> None:
+        normalized_msg = (
+            message
+            if ECON_ISOLATION_VIOLATION_CODE in message
+            else f"{ECON_ISOLATION_VIOLATION_CODE}: {message}"
+        )
+        super().__init__(normalized_msg)
+        self.code: str = ECON_ISOLATION_VIOLATION_CODE
+        self.error_code = ECON_ISOLATION_VIOLATION_CODE
+        self.rule_id = rule_id
+        self.target: str = target.value if isinstance(target, EconGovernanceTarget) else str(target)
+        self.source_domain: str = source_domain
+        self.requested_vote_weight: Any = requested_vote_weight
+        self.tag_present: str | None = tag_present
+        self.effective_vote_weight = ECON_EFFECTIVE_VOTE_WEIGHT
+
+
+@dataclass(frozen=True)
+class EconomicIsolationPayload:
+    """Payload econômico/billing/DePIN sujeito ao isolamento `FC-07` (`vote_weight == 0`)."""
+
+    payload_id: str
+    source_domain: str
+    isolation_tag: str = RESOURCE_PROVISIONING_ONLY
+    vote_weight: int | float = 0
+    requests_vote_authority: bool = False
+    requests_promotion_authority: bool = False
+    resource_units: int = 0
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class EconIsolationCheckResult:
+    """Resultado imutável da verificação fail-closed `FC-07` (`RESOURCE_PROVISIONING_ONLY`)."""
+
+    target: EconGovernanceTarget
+    is_economic_payload: bool
+    source_domain: str
+    isolation_tag: str | None
+    effective_vote_weight: int
+    rule_id: str = ECON_ISOLATION_RULE_ID
+
+    def __post_init__(self) -> None:
+        if isinstance(self.effective_vote_weight, bool) or not isinstance(
+            self.effective_vote_weight, int
+        ):
+            raise EconIsolationViolationError(
+                "effective_vote_weight deve ser inteiro estrito.",
+                target=self.target,
+                source_domain=self.source_domain,
+                requested_vote_weight=self.effective_vote_weight,
+                tag_present=self.isolation_tag,
+            )
+        if self.is_economic_payload:
+            if self.isolation_tag != RESOURCE_PROVISIONING_ONLY:
+                raise EconIsolationViolationError(
+                    f"Payload econômico exige tag obrigatória {RESOURCE_PROVISIONING_ONLY!r}.",
+                    target=self.target,
+                    source_domain=self.source_domain,
+                    requested_vote_weight=self.effective_vote_weight,
+                    tag_present=self.isolation_tag,
+                )
+            if self.effective_vote_weight != ECON_EFFECTIVE_VOTE_WEIGHT:
+                raise EconIsolationViolationError(
+                    "Invariante FC-07 violada: payload econômico exige effective_vote_weight == 0.",
+                    target=self.target,
+                    source_domain=self.source_domain,
+                    requested_vote_weight=self.effective_vote_weight,
+                    tag_present=self.isolation_tag,
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado da verificação de isolamento econômico em dicionário JSON."""
+        return {
+            "target": self.target.value,
+            "is_economic_payload": bool(self.is_economic_payload),
+            "source_domain": self.source_domain,
+            "isolation_tag": self.isolation_tag,
+            "effective_vote_weight": self.effective_vote_weight,
+            "rule_id": self.rule_id,
+        }
+
+
+@dataclass(frozen=True)
+class L7GovernanceDecisionRequest:
+    """Solicitação submetida ao receptor de governança `L7` (Guardian AIs α/β/γ / Warden)."""
+
+    proposal_id: str
+    guardian_id: str
+    action: str
+    tau_status: AgiTauStatus | str = AgiTauStatus.HOLD
+    vote_weight: int | float = 1
+    source_domain: str = EconPayloadOrigin.GOVERNANCE_NATIVE.value
+    isolation_tag: str | None = None
+    economic_payload: EconomicIsolationPayload | Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class L7GovernanceDecisionVerdict:
+    """Veredito selado por JCS SHA-256 do receptor `L7` com invariante `vote_weight == 0` para ECON."""
+
+    schema_version: str
+    target: EconGovernanceTarget
+    proposal_id: str
+    guardian_id: str
+    action: str
+    accepted: bool
+    is_economic_payload: bool
+    effective_vote_weight: int
+    isolation_tag: str | None
+    reason_code: str
+    reason_pt_br: str
+    normative_gates: Mapping[str, str]
+    receipt_jcs_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.schema_version != USF_P7_ECON_ISOLATION_SCHEMA_VERSION:
+            raise ValueError(
+                f"FAIL_CLOSED: schema_version inválido no receptor L7: {self.schema_version!r}."
+            )
+        if self.target is not EconGovernanceTarget.L7:
+            raise ValueError("FAIL_CLOSED: target do veredito L7 deve ser EconGovernanceTarget.L7.")
+        _require_canonical_normative_gates(self.normative_gates)
+        _require_sha256_hex64(
+            self.receipt_jcs_sha256,
+            field_name="receipt_jcs_sha256",
+            reject_uniform_placeholder=True,
+        )
+        if isinstance(self.effective_vote_weight, bool) or not isinstance(
+            self.effective_vote_weight, int
+        ):
+            raise EconIsolationViolationError(
+                "effective_vote_weight inválido no veredito L7.",
+                target=EconGovernanceTarget.L7,
+                requested_vote_weight=self.effective_vote_weight,
+                tag_present=self.isolation_tag,
+            )
+        if self.is_economic_payload and (
+            self.effective_vote_weight != ECON_EFFECTIVE_VOTE_WEIGHT
+            or self.isolation_tag != RESOURCE_PROVISIONING_ONLY
+        ):
+            raise EconIsolationViolationError(
+                "Invariante FC-07 violada no veredito L7: payload econômico deve ter "
+                "RESOURCE_PROVISIONING_ONLY e effective_vote_weight == 0.",
+                target=EconGovernanceTarget.L7,
+                requested_vote_weight=self.effective_vote_weight,
+                tag_present=self.isolation_tag,
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o veredito do receptor L7 em dicionário JSON determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "target": self.target.value,
+            "proposal_id": self.proposal_id,
+            "guardian_id": self.guardian_id,
+            "action": self.action,
+            "accepted": self.accepted,
+            "is_economic_payload": self.is_economic_payload,
+            "effective_vote_weight": self.effective_vote_weight,
+            "isolation_tag": self.isolation_tag,
+            "reason_code": self.reason_code,
+            "reason_pt_br": self.reason_pt_br,
+            "normative_gates": dict(self.normative_gates),
+            "receipt_jcs_sha256": self.receipt_jcs_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class L10QuorumVoteRequest:
+    """Solicitação submetida ao receptor de governança `L10 Quórum` (`4/7`)."""
+
+    quorum_session_id: str
+    voter_id: str
+    vote: str
+    tau_status: AgiTauStatus | str = AgiTauStatus.HOLD
+    vote_weight: int | float = 1
+    quorum_threshold: str = "4/7"
+    source_domain: str = EconPayloadOrigin.GOVERNANCE_NATIVE.value
+    isolation_tag: str | None = None
+    economic_payload: EconomicIsolationPayload | Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class L10QuorumVoteVerdict:
+    """Veredito selado por JCS SHA-256 do receptor `L10 Quórum` com invariante `vote_weight == 0` para ECON."""
+
+    schema_version: str
+    target: EconGovernanceTarget
+    quorum_session_id: str
+    voter_id: str
+    vote: str
+    quorum_threshold: str
+    accepted: bool
+    is_economic_payload: bool
+    effective_vote_weight: int
+    isolation_tag: str | None
+    reason_code: str
+    reason_pt_br: str
+    normative_gates: Mapping[str, str]
+    receipt_jcs_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.schema_version != USF_P7_ECON_ISOLATION_SCHEMA_VERSION:
+            raise ValueError(
+                f"FAIL_CLOSED: schema_version inválido no receptor L10 Quórum: {self.schema_version!r}."
+            )
+        if self.target is not EconGovernanceTarget.L10_QUORUM:
+            raise ValueError(
+                "FAIL_CLOSED: target do veredito L10 deve ser EconGovernanceTarget.L10_QUORUM."
+            )
+        if self.quorum_threshold != "4/7":
+            raise ValueError("FAIL_CLOSED: quorum_threshold do receptor L10 deve ser '4/7'.")
+        _require_canonical_normative_gates(self.normative_gates)
+        _require_sha256_hex64(
+            self.receipt_jcs_sha256,
+            field_name="receipt_jcs_sha256",
+            reject_uniform_placeholder=True,
+        )
+        if isinstance(self.effective_vote_weight, bool) or not isinstance(
+            self.effective_vote_weight, int
+        ):
+            raise EconIsolationViolationError(
+                "effective_vote_weight inválido no veredito L10 Quórum.",
+                target=EconGovernanceTarget.L10_QUORUM,
+                requested_vote_weight=self.effective_vote_weight,
+                tag_present=self.isolation_tag,
+            )
+        if self.is_economic_payload and (
+            self.effective_vote_weight != ECON_EFFECTIVE_VOTE_WEIGHT
+            or self.isolation_tag != RESOURCE_PROVISIONING_ONLY
+        ):
+            raise EconIsolationViolationError(
+                "Invariante FC-07 violada no veredito L10 Quórum: payload econômico deve ter "
+                "RESOURCE_PROVISIONING_ONLY e effective_vote_weight == 0.",
+                target=EconGovernanceTarget.L10_QUORUM,
+                requested_vote_weight=self.effective_vote_weight,
+                tag_present=self.isolation_tag,
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o veredito do receptor L10 Quórum em dicionário JSON determinístico."""
+        return {
+            "schema_version": self.schema_version,
+            "target": self.target.value,
+            "quorum_session_id": self.quorum_session_id,
+            "voter_id": self.voter_id,
+            "vote": self.vote,
+            "quorum_threshold": self.quorum_threshold,
+            "accepted": self.accepted,
+            "is_economic_payload": self.is_economic_payload,
+            "effective_vote_weight": self.effective_vote_weight,
+            "isolation_tag": self.isolation_tag,
+            "reason_code": self.reason_code,
+            "reason_pt_br": self.reason_pt_br,
+            "normative_gates": dict(self.normative_gates),
+            "receipt_jcs_sha256": self.receipt_jcs_sha256,
+        }
+
+
+@runtime_checkable
+class EconIsolationGuardPort(Protocol):
+    """Protocolo estrutural para isolamento econômico fail-closed `FC-07` (`ECON -.-> V4`)."""
+
+    def enforce_economic_isolation(
+        self,
+        *,
+        target: EconGovernanceTarget,
+        source_domain: str = EconPayloadOrigin.GOVERNANCE_NATIVE.value,
+        isolation_tag: str | None = None,
+        vote_weight: int | float = 0,
+        economic_payload: EconomicIsolationPayload | Mapping[str, Any] | None = None,
+        requested_action: str = "",
+    ) -> EconIsolationCheckResult:
+        """Valida isolamento econômico fail-closed (`RESOURCE_PROVISIONING_ONLY` e `vote_weight == 0`)."""
+        ...
+
+    def receive_l7_governance_input(
+        self, request: L7GovernanceDecisionRequest
+    ) -> L7GovernanceDecisionVerdict:
+        """Receptor `L7` com guarda fail-closed `ECON_ISOLATION_VIOLATION`."""
+        ...
+
+    def receive_l10_quorum_input(self, request: L10QuorumVoteRequest) -> L10QuorumVoteVerdict:
+        """Receptor `L10 Quórum` (`4/7`) com guarda fail-closed `ECON_ISOLATION_VIOLATION`."""
+        ...
+
+    def evaluate_model_registry_promotion(
+        self, request: ModelRegistryPromotionRequest
+    ) -> ModelRegistryPromotionVerdict:
+        """Receptor `ModelRegistry` com guarda fail-closed `ECON_ISOLATION_VIOLATION`."""
+        ...
+
+
 __all__ = [
     "AGI_ACTION_GATES",
     "AGI_ACTION_GATE_FAIL_STAGE",
@@ -2140,7 +2522,15 @@ __all__ = [
     "ARKHE_P2P_CONTENT_HASH",
     "ARKHE_P2P_SYMMETRIC_NAT_NOTICE",
     "ARKHE_SDP1_PREFIX",
+    "ECON_ALLOWED_PROVISIONING_ACTIONS",
+    "ECON_EFFECTIVE_VOTE_WEIGHT",
+    "ECON_ISOLATION_ADVERSARIAL_ID",
+    "ECON_ISOLATION_RULE_ID",
+    "ECON_ISOLATION_TAG",
+    "ECON_ISOLATION_VIOLATION_CODE",
+    "ECON_ORIGIN_DOMAINS",
     "P2P_BROWSER_FORBIDDEN_TRANSPORTS",
+    "RESOURCE_PROVISIONING_ONLY",
     "USF_P7_AGI_AUTHORITY_NOTICE",
     "USF_P7_AGI_CANONICALIZATION",
     "USF_P7_AGI_CONTAINMENT_SCHEMA_VERSION",
@@ -2160,6 +2550,7 @@ __all__ = [
     "USF_P7_AGI_UI_SECURITY_AUTHORITY_LABEL",
     "USF_P7_DEPIN_JOB_SCHEMA_VERSION",
     "USF_P7_DPG_S1_PROMOTION_SCHEMA_VERSION",
+    "USF_P7_ECON_ISOLATION_SCHEMA_VERSION",
     "USF_P7_P2P_VALIDATION_SCHEMA_VERSION",
     "USF_P7_STANDALONE_APP_SNAPSHOT_ALLOWED_KEYS",
     "USF_P7_STANDALONE_APP_SNAPSHOT_SCHEMA_VERSION",
@@ -2189,11 +2580,21 @@ __all__ = [
     "DpgS1PromotionRequest",
     "DpgS1PromotionVerdict",
     "DpgS1PromotionVerdictCode",
+    "EconGovernanceTarget",
+    "EconIsolationCheckResult",
+    "EconIsolationGuardPort",
+    "EconIsolationViolationError",
+    "EconPayloadOrigin",
+    "EconomicIsolationPayload",
     "EvidenceProvenanceOrigin",
     "Fc10FreezeGateAssessment",
     "Fc10FreezeGateError",
     "FreezeGateState",
     "GovernanceL7L10Summary",
+    "L7GovernanceDecisionRequest",
+    "L7GovernanceDecisionVerdict",
+    "L10QuorumVoteRequest",
+    "L10QuorumVoteVerdict",
     "ModelRegistryOperation",
     "ModelRegistryPromotionRequest",
     "ModelRegistryPromotionVerdict",
