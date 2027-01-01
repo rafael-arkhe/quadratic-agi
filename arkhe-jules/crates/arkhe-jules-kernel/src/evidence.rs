@@ -1,5 +1,7 @@
 use arkhe_jules_core::{
-    cbor, ArkheError, ContentHash, SessionAttestationQuote, Timestamp, WorkerExecutionRecord,
+    cbor, ArkheError, ContentHash, PqcCryptoError, PqcSignaturePolicy, PqcVerifyingKeyMaterial,
+    SessionAttestationQuote, SignatureProfile, Timestamp, WorkerExecutionRecord,
+    JULES_PQC_HYBRID_CONTEXT,
 };
 pub use arkhe_jules_core::{
     SafetyClearance, MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN,
@@ -8,7 +10,7 @@ pub use arkhe_jules_core::{
 pub use arkhe_jules_journal::{
     ContentAddressedEvidenceStore, EvidenceChainHead, EvidenceReceipt, EvidenceStoreError,
 };
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -196,7 +198,8 @@ pub enum SignerRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedKey {
     pub role: SignerRole,
-    pub verifying_key: VerifyingKey,
+    pub verifying_key: Option<VerifyingKey>,
+    pub key_material: PqcVerifyingKeyMaterial,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +216,16 @@ pub enum KeyVerificationError {
     InvalidSignature {
         key_id: String,
     },
+    ClassicDowngradeRejected {
+        key_id: String,
+        profile: SignatureProfile,
+    },
+    PartialHybridSignature {
+        key_id: String,
+    },
+    InvalidFips204Context {
+        key_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -224,6 +237,7 @@ pub struct TrustedKeyRegistry {
     keys: HashMap<String, TrustedKey>,
     pinned_model_weights_hash: ContentHash,
     pinned_workload_id: Option<ContentHash>,
+    pqc_policy: PqcSignaturePolicy,
 }
 
 impl TrustedKeyRegistry {
@@ -239,6 +253,7 @@ impl TrustedKeyRegistry {
             keys: HashMap::new(),
             pinned_model_weights_hash,
             pinned_workload_id: None,
+            pqc_policy: PqcSignaturePolicy::Transitional,
         })
     }
 
@@ -248,7 +263,26 @@ impl TrustedKeyRegistry {
             keys: HashMap::new(),
             pinned_model_weights_hash: ContentHash::ZERO,
             pinned_workload_id: None,
+            pqc_policy: PqcSignaturePolicy::Transitional,
         }
+    }
+
+    /// Configura a política PQC (`Transitional` ou `PqcStrict` pós-2028) no registro.
+    #[must_use]
+    pub fn with_pqc_policy(mut self, policy: PqcSignaturePolicy) -> Self {
+        self.pqc_policy = policy;
+        self
+    }
+
+    /// Atualiza a política PQC (`Transitional` ou `PqcStrict` pós-2028) no registro.
+    pub fn set_pqc_policy(&mut self, policy: PqcSignaturePolicy) {
+        self.pqc_policy = policy;
+    }
+
+    /// Retorna a política PQC ativa no registro.
+    #[must_use]
+    pub fn pqc_policy(&self) -> PqcSignaturePolicy {
+        self.pqc_policy
     }
 
     /// Fixa um `workload_id` esperado não-nulo para validação fail-closed no consumidor.
@@ -288,11 +322,28 @@ impl TrustedKeyRegistry {
         role: SignerRole,
         verifying_key: VerifyingKey,
     ) {
+        self.register_pqc(
+            key_id,
+            role,
+            PqcVerifyingKeyMaterial::ed25519_legacy(verifying_key),
+        );
+    }
+
+    /// Registra uma chave confiável com perfil criptográfico explícito (`Ed25519Legacy`,
+    /// `HybridEd25519MlDsa65` ou `MlDsa65`).
+    pub fn register_pqc(
+        &mut self,
+        key_id: impl Into<String>,
+        role: SignerRole,
+        key_material: PqcVerifyingKeyMaterial,
+    ) {
+        let verifying_key = key_material.ed25519;
         self.keys.insert(
             key_id.into(),
             TrustedKey {
                 role,
                 verifying_key,
+                key_material,
             },
         );
     }
@@ -320,6 +371,25 @@ impl TrustedKeyRegistry {
         message: &[u8],
         signature_bytes: &[u8],
     ) -> Result<(), KeyVerificationError> {
+        self.verify_strict_with_context(
+            key_id,
+            expected_role,
+            message,
+            signature_bytes,
+            JULES_PQC_HYBRID_CONTEXT,
+        )
+    }
+
+    /// Verifica estritamente `signature_bytes` contra a chave registrada para `key_id` e
+    /// `expected_role`, aplicando `self.pqc_policy` e separação de domínio `fips204_context`.
+    pub fn verify_strict_with_context(
+        &self,
+        key_id: &str,
+        expected_role: SignerRole,
+        message: &[u8],
+        signature_bytes: &[u8],
+        fips204_context: &[u8],
+    ) -> Result<(), KeyVerificationError> {
         if signature_bytes.is_empty() {
             return Err(KeyVerificationError::MissingSignature);
         }
@@ -336,18 +406,30 @@ impl TrustedKeyRegistry {
                 actual: trusted.role,
             });
         }
-        let sig_array: [u8; 64] =
-            signature_bytes
-                .try_into()
-                .map_err(|_| KeyVerificationError::InvalidSignature {
-                    key_id: key_id.to_string(),
-                })?;
-        let signature = Signature::from_bytes(&sig_array);
         trusted
-            .verifying_key
-            .verify_strict(message, &signature)
-            .map_err(|_| KeyVerificationError::InvalidSignature {
-                key_id: key_id.to_string(),
+            .key_material
+            .verify_bytes(message, signature_bytes, fips204_context, self.pqc_policy)
+            .map_err(|err| match err {
+                PqcCryptoError::ClassicDowngradeRejected { profile } => {
+                    KeyVerificationError::ClassicDowngradeRejected {
+                        key_id: key_id.to_string(),
+                        profile,
+                    }
+                }
+                PqcCryptoError::EmptyFips204Context => {
+                    KeyVerificationError::InvalidFips204Context {
+                        key_id: key_id.to_string(),
+                    }
+                }
+                PqcCryptoError::MissingEd25519Signature
+                | PqcCryptoError::MissingMlDsa65Signature => {
+                    KeyVerificationError::PartialHybridSignature {
+                        key_id: key_id.to_string(),
+                    }
+                }
+                _ => KeyVerificationError::InvalidSignature {
+                    key_id: key_id.to_string(),
+                },
             })
     }
 }

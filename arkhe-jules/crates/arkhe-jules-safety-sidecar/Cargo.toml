@@ -31,4 +31,5 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+arkhe-pqc-core = { workspace = true }
 arkhe-safety-lease-core = { workspace = true, features = ["test-support"] }

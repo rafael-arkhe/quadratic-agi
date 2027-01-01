@@ -43,5 +43,6 @@ opentelemetry = { workspace = true }
 
 [dev-dependencies]
 arkhe-jules-journal = { workspace = true, features = ["test-utils"] }
+arkhe-pqc-core = { workspace = true }
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 tracing-subscriber = { workspace = true }

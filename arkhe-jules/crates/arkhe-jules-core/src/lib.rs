@@ -5,6 +5,7 @@ pub mod egress;
 pub mod error;
 pub mod hash;
 pub mod ipc;
+pub mod pqc;
 pub mod safety_text;
 pub mod strict_json;
 pub mod types;
@@ -21,8 +22,9 @@ pub use diff_paths::{
     parse_diff_paths_and_symlinks, split_diff_git_paths, unquote_git_path,
 };
 pub use egress::{
-    hardened_http_client_builder, hardened_http_client_builder_with_resolver, EgressError,
-    EgressPolicy, SafeEgressResolver,
+    hardened_http_client_builder, hardened_http_client_builder_with_resolver,
+    hardened_http_client_builder_with_resolver_and_tls_profile,
+    hardened_http_client_builder_with_tls_profile, EgressError, EgressPolicy, SafeEgressResolver,
 };
 pub use error::ArkheError;
 pub use hash::ContentHash;
@@ -33,6 +35,13 @@ pub use ipc::{
     ARKHE_JULES_METRICS_BIND_ENV, ARKHE_SAFETY_SIDECAR_METRICS_BIND_ENV,
     DEFAULT_DAEMON_SOCKET_PATH, MAX_IPC_FRAME_BYTES, MAX_W3C_TRACEPARENT_BYTES,
     SIDECAR_OTLP_ENDPOINT_ENV_VARS,
+};
+pub use pqc::{
+    build_pqc_tls_client_config, build_pqc_tls_crypto_provider, build_pqc_tls_server_config,
+    PqcCryptoError, PqcSignatureEnvelope, PqcSignaturePolicy, PqcSigningKeyMaterial,
+    PqcVerifyingKeyMaterial, SignatureProfile, TlsPqcConfigError, TlsPqcProfile, ED25519_PK_LEN,
+    ED25519_SIG_LEN, JULES_L10_QUARANTINE_FIPS204_CONTEXT, JULES_PQC_HYBRID_CONTEXT,
+    JULES_SAFETY_PLANE_FIPS204_CONTEXT, JULES_TRUST_ROOT_FIPS204_CONTEXT,
 };
 pub use safety_text::{
     fold_confusable_char, fold_unicode_scalar_uts39, is_invisible_format_char,

@@ -1,8 +1,11 @@
-use arkhe_jules_core::{hardened_http_client_builder, sanitize_w3c_traceparent, EgressPolicy};
+use arkhe_jules_core::{
+    build_pqc_tls_client_config, hardened_http_client_builder, sanitize_w3c_traceparent,
+    EgressPolicy, TlsPqcProfile,
+};
 use arkhe_jules_worker::{SignedDigest, WorkerSigner, WorkerSignerError};
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
-use reqwest::{Certificate, Client, Identity, Url};
+use reqwest::{Client, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -78,6 +81,8 @@ pub struct KmsTlsConfig {
     pub ca_cert_pem: Option<Vec<u8>>,
     /// Optional PEM-encoded mTLS client identity (client certificate chain + private key).
     pub client_identity_pem: Option<Vec<u8>>,
+    /// Perfil TLS/mTLS pós-quântico (`X25519MLKEM768` híbrido por padrão, ou `PqcStrictX25519MlKem768Only`).
+    pub pqc_profile: TlsPqcProfile,
 }
 
 impl KmsTlsConfig {
@@ -130,6 +135,7 @@ impl KmsTlsConfig {
         Ok(Self {
             ca_cert_pem,
             client_identity_pem,
+            pqc_profile: TlsPqcProfile::HybridX25519MlKem768,
         })
     }
 }
@@ -177,33 +183,20 @@ impl HttpKmsSigner {
             ));
         }
 
-        let mut builder = Self::base_http_client_builder().https_only(true);
+        let tls_config = build_pqc_tls_client_config(
+            tls.pqc_profile,
+            tls.ca_cert_pem.as_deref(),
+            tls.client_identity_pem.as_deref(),
+        )
+        .map_err(|e| {
+            WorkerSignerError::BackendUnreachable(format!(
+                "invalid KMS TLS/mTLS PQC configuration: {e}"
+            ))
+        })?;
 
-        if let Some(ca_pem) = tls.ca_cert_pem {
-            let certs = Certificate::from_pem_bundle(&ca_pem).map_err(|e| {
-                WorkerSignerError::BackendUnreachable(format!(
-                    "invalid KMS pinned CA certificate PEM: {e}"
-                ))
-            })?;
-            if certs.is_empty() {
-                return Err(WorkerSignerError::BackendUnreachable(
-                    "invalid KMS pinned CA certificate PEM: no certificates found".into(),
-                ));
-            }
-            builder = builder.tls_built_in_root_certs(false);
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-
-        if let Some(identity_pem) = tls.client_identity_pem {
-            let identity = Identity::from_pem(&identity_pem).map_err(|e| {
-                WorkerSignerError::BackendUnreachable(format!(
-                    "invalid KMS mTLS client identity PEM: {e}"
-                ))
-            })?;
-            builder = builder.identity(identity);
-        }
+        let builder = Self::base_http_client_builder()
+            .https_only(true)
+            .use_preconfigured_tls(tls_config);
 
         let http = builder
             .build()
@@ -585,6 +578,7 @@ mod tests {
             KmsTlsConfig {
                 ca_cert_pem: Some(b"not-a-valid-ca-pem".to_vec()),
                 client_identity_pem: None,
+                pqc_profile: TlsPqcProfile::HybridX25519MlKem768,
             },
         );
         assert!(matches!(
@@ -599,12 +593,29 @@ mod tests {
             KmsTlsConfig {
                 ca_cert_pem: None,
                 client_identity_pem: Some(b"not-a-valid-client-identity".to_vec()),
+                pqc_profile: TlsPqcProfile::HybridX25519MlKem768,
             },
         );
         assert!(matches!(
             bad_identity,
             Err(WorkerSignerError::BackendUnreachable(_))
         ));
+    }
+
+    #[test]
+    fn kms_tls_config_supports_hybrid_and_pqc_strict_x25519mlkem768_profiles() {
+        let default_tls = KmsTlsConfig::default();
+        assert_eq!(default_tls.pqc_profile, TlsPqcProfile::HybridX25519MlKem768);
+        HttpKmsSigner::new_with_tls("https://kms.internal:8443", "v1", None, default_tls)
+            .expect("KMS com perfil TLS híbrido X25519MLKEM768 deve inicializar");
+
+        let strict_tls = KmsTlsConfig {
+            ca_cert_pem: None,
+            client_identity_pem: None,
+            pqc_profile: TlsPqcProfile::PqcStrictX25519MlKem768Only,
+        };
+        HttpKmsSigner::new_with_tls("https://kms.internal:8443", "v1", None, strict_tls)
+            .expect("KMS com perfil TLS pqc_strict X25519MLKEM768 deve inicializar");
     }
 
     #[test]

@@ -569,11 +569,17 @@ name = "arkhe-jules-core"
 version = "0.1.0"
 dependencies = [
  "arkhe-health",
+ "arkhe-pqc-core",
  "blake3",
  "chrono",
  "ciborium",
+ "ed25519-dalek 2.2.0",
  "hex",
+ "rcgen",
  "reqwest 0.12.28",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
@@ -581,6 +587,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "unicode-security",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -603,6 +610,7 @@ dependencies = [
  "arkhe-jules-verifier",
  "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
+ "arkhe-pqc-core",
  "arkhe-safety-protocol",
  "arkhe-strict-json",
  "arkhe-telemetry",
@@ -647,6 +655,7 @@ dependencies = [
  "arkhe-jules-core",
  "arkhe-jules-journal",
  "arkhe-jules-kernel",
+ "arkhe-pqc-core",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -680,6 +689,7 @@ dependencies = [
  "arkhe-health",
  "arkhe-jules-core",
  "arkhe-jules-kernel",
+ "arkhe-pqc-core",
  "arkhe-safety-lease-core",
  "arkhe-safety-protocol",
  "arkhe-supervisor",

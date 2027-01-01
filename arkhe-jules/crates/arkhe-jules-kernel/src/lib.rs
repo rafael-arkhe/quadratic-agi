@@ -9,6 +9,11 @@ pub mod safety_plane;
 pub mod trust_root;
 pub mod uds_ipc;
 
+pub use arkhe_jules_core::{
+    PqcCryptoError, PqcSignatureEnvelope, PqcSignaturePolicy, PqcSigningKeyMaterial,
+    PqcVerifyingKeyMaterial, SignatureProfile, JULES_L10_QUARANTINE_FIPS204_CONTEXT,
+    JULES_PQC_HYBRID_CONTEXT, JULES_SAFETY_PLANE_FIPS204_CONTEXT, JULES_TRUST_ROOT_FIPS204_CONTEXT,
+};
 pub use arkhe_jules_journal::{
     LeaseToken, ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof,
 };

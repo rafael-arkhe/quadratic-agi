@@ -191,11 +191,12 @@ impl ContainmentGate {
         let payload = clearance
             .signing_payload()
             .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
-        self.keys.verify_strict(
+        self.keys.verify_strict_with_context(
             &clearance.signer_key_id,
             SignerRole::SafetyPlane,
             payload.as_bytes(),
             &clearance.signature,
+            arkhe_jules_core::JULES_SAFETY_PLANE_FIPS204_CONTEXT,
         )?;
 
         Ok(())
