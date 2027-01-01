@@ -5,7 +5,7 @@
   "cbor_profile_version": "1.0.0",
   "rfc_reference": "RFC 8949 §4.2",
   "ssot_repository": "rafael-arkhe/arkhe-os",
-  "ssot_reference": "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539",
+  "ssot_reference": "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0",
   "governance_locks": {
     "PARSERS_NOT_AUTHORIZED": true,
     "IMPLEMENTATION_NOT_AUTHORIZED": true,
@@ -19,6 +19,16 @@
     "total": 34
   },
   "normative_amendments": {
+    "CBOR-N002": {
+      "fixture_id": "CBOR-N002",
+      "subprofile": "AOS-CBOR-C14N-1",
+      "map_key_policy": "int_only",
+      "superset_profile": "ARKHE-CBOR-C14N-1",
+      "superset_map_key_policy": "int_or_tstr",
+      "expected_error_code": "ERR_CBOR_NON_INTEGER_MAP_KEY",
+      "error_layer": "cbor_parser_syntax",
+      "rationale_pt_br": "Mapa com chave tstr ({'a': 1}) é rejeitado exclusivamente no subperfil estrito AOS-CBOR-C14N-1 (chaves de mapa exclusivamente inteiras). No superconjunto poliglota ARKHE-CBOR-C14N-1 (chaves int | tstr), chaves tstr em UTF-8 NFC ordenadas por bytes CBOR codificados são aceitas (ver POLY-CBOR-V012 em arkhe-polyglot-cbor-corpus-v0.1.json)."
+    },
     "CBOR-N018": {
       "fixture_id": "CBOR-N018",
       "expected_error_code": "ERR_SCHEMA_INT_OUT_OF_RANGE",
@@ -35,7 +45,7 @@
     "aos_core_cddl_sha256": "256f2b8b2afe6ff326b3b443f5cdafdbcd544a81273b2213b8dd09fd1b924a5a",
     "competing_standard_created": false,
     "existing_vectors_modified": false,
-    "note_pt_br": "Espelho canônico em rafael-arkhe/quadratic-agi reconciliado byte a byte com rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539. ARKHE-CBOR-C14N-1 v1.0.0 reconcilia-se formalmente com AOS-CBOR-C14N-1 em rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json e rafael-arkhe/arkhe-os:docs/contracts/aos-core-v0.1.cddl sem criar padrão concorrente e sem alterar nenhum vetor existente.",
+    "note_pt_br": "Espelho canônico byte-a-byte em rafael-arkhe/quadratic-agi reconciliado com o SSOT rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0 e com AOS-CBOR-C14N-1 em rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json e rafael-arkhe/arkhe-os:docs/contracts/aos-core-v0.1.cddl, sem criar padrão concorrente e sem alterar nenhum vetor existente.",
     "reconciled_vector_mappings": {
       "CBOR-V011": "cbor-map-int-key-order",
       "CBOR-V014": "cose-sign1-local-cap-root.protected_cbor_hex",
@@ -247,7 +257,9 @@
       "id": "CBOR-N002",
       "path": "fixtures/negative/CBOR-N002.cbor",
       "classification": "negative",
-      "description_pt_br": "Mapa com chave não inteira ({'a': 1}), proibido no perfil de chaves inteiras numéricas AOS-CBOR-C14N-1.",
+      "subprofile": "AOS-CBOR-C14N-1",
+      "map_key_policy": "int_only",
+      "description_pt_br": "Mapa com chave não inteira ({'a': 1}), proibido no subperfil de chaves exclusivamente inteiras AOS-CBOR-C14N-1 (no superconjunto ARKHE-CBOR-C14N-1, chaves int | tstr em UTF-8 NFC são permitidas).",
       "hex": "a1616101",
       "byte_length": 4,
       "sha256": "eb989b4a620fd259ae02181bdab4fc3eb6dc6b45eb7322999bb1416bce318926",
