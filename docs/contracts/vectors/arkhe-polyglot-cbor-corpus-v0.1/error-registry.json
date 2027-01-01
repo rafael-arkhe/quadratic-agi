@@ -3,7 +3,7 @@
   "status": "FIXTURE_PACKAGE_DRAFT",
   "cbor_profile": "ARKHE-CBOR-C14N-1",
   "ssot_repository": "rafael-arkhe/arkhe-os",
-  "ssot_reference": "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539",
+  "ssot_reference": "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0",
   "layers": {
     "cbor_parser_syntax": {
       "description_pt_br": "Camada de sintaxe, boa formação e codificação determinística CBOR (RFC 8949 §4.2 + ARKHE-CBOR-C14N-1 / AOS-CBOR-C14N-1): indefinite-length, inteiros/comprimentos não-mínimos, floats/NaN/Infinity/undefined, UTF-8 inválido ou não-NFC, chaves duplicadas/desordenadas/não inteiras, tags proibidas, trailing bytes e entrada truncada.",
@@ -37,6 +37,22 @@
   },
   "normative_rules": [
     {
+      "rule_id": "CBOR-N002-AOS-SUBPROFILE-BOUNDARY",
+      "fixture_id": "CBOR-N002",
+      "required_subprofile": "AOS-CBOR-C14N-1",
+      "map_key_policy": "int_only",
+      "superset_profile": "ARKHE-CBOR-C14N-1",
+      "superset_map_key_policy": "int_or_tstr",
+      "required_error_code": "ERR_CBOR_NON_INTEGER_MAP_KEY",
+      "required_error_layer": "cbor_parser_syntax",
+      "applies_to_languages": [
+        "Go",
+        "Rust",
+        "Python"
+      ],
+      "statement_pt_br": "A fixture CBOR-N002 ({'a': 1}) é regra específica do subperfil estrito AOS-CBOR-C14N-1 (chaves de mapa exclusivamente inteiras) e não contradiz o superconjunto ARKHE-CBOR-C14N-1 (chaves int | tstr, ex.: POLY-CBOR-V012)."
+    },
+    {
       "rule_id": "CBOR-N018-SCHEMA-LAYER-BOUNDARY",
       "fixture_id": "CBOR-N018",
       "required_error_code": "ERR_SCHEMA_INT_OUT_OF_RANGE",
@@ -63,11 +79,13 @@
     {
       "code": "ERR_CBOR_NON_INTEGER_MAP_KEY",
       "error_layer": "cbor_parser_syntax",
+      "subprofile": "AOS-CBOR-C14N-1",
+      "normative_rule": "CBOR-N002-AOS-SUBPROFILE-BOUNDARY",
       "aos_cbor_c14n_1_equivalent": "ERR_AOS_NON_INTEGER_MAP_KEY",
       "fixtures": [
         "CBOR-N002"
       ],
-      "description_pt_br": "Mapa com chave não inteira ({'a': 1}), proibido no perfil de chaves inteiras numéricas AOS-CBOR-C14N-1."
+      "description_pt_br": "Mapa com chave não inteira ({'a': 1}), proibido no subperfil de chaves exclusivamente inteiras AOS-CBOR-C14N-1."
     },
     {
       "code": "ERR_CBOR_NON_MINIMAL_INT",

@@ -6,11 +6,13 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity,
-    promotion_approval_hash, read_frame, run_unix_server, run_unix_server_with_shutdown,
-    write_frame, AsyncSafetyPlane, AsyncSqliteJournal, CreatedSession, DaemonInitError,
-    DaemonService, ExecutedSession, JulesSessionExecutor, PeerAuthPolicy, RemoteSessionStatus,
-    SessionExecutionError, SessionExecutor, SocketCleanupGuard, UnixSafetyPlaneClient,
-    CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    load_verifier_config, promotion_approval_hash, read_frame, run_unix_server,
+    run_unix_server_with_shutdown, run_unix_server_with_shutdown_and_limit, write_frame,
+    AsyncSafetyPlane, AsyncSqliteJournal, CreatedSession, DaemonInitError, DaemonService,
+    ExecutedSession, IpcError, JulesSessionExecutor, PeerAuthPolicy, RemoteSessionStatus,
+    ServerConfig, SessionExecutionError, SessionExecutor, SocketCleanupGuard,
+    UnixSafetyPlaneClient, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY,
+    DEFAULT_SAFETY_PLANE_TIMEOUT, MAX_CONCURRENT_IPC_CONNECTIONS,
 };
 use arkhe_jules_journal::{
     ContentAddressedEvidenceStore, FileJournal, LeaseToken, ReconcileCandidate,
@@ -578,7 +580,7 @@ impl TestEnv {
             manifest,
             policy_digest: ContentHash::hash(b"v1"),
             journal_path: std::env::temp_dir().join(format!("{unique}-journal.db")),
-            socket_path: std::env::temp_dir().join(format!("{unique}.sock")),
+            socket_path: safety_plane_dir.join("daemon.sock"),
             safety_plane_dir,
             safety_plane_socket_path,
             lease_path,
@@ -7068,4 +7070,498 @@ async fn rejects_sidecar_clearance_with_unpinned_or_mismatched_workload_id() {
     );
 
     let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn ipc_rejects_excess_concurrent_connections_with_semaphore() {
+    assert_eq!(MAX_CONCURRENT_IPC_CONNECTIONS, 64);
+    assert_eq!(
+        ServerConfig::default().max_concurrent_connections,
+        MAX_CONCURRENT_IPC_CONNECTIONS
+    );
+
+    let env = TestEnv::new("ipc-semaphore");
+    let service = env.build_service().await.unwrap();
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_handle = tokio::spawn(run_unix_server_with_shutdown_and_limit(
+        listener,
+        service,
+        auth,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+        Duration::from_secs(5),
+        2,
+    ));
+
+    // Ocupa os 2 permits de concorrência mantendo conexões abertas sem enviar frame.
+    let held_conn_1 = UnixStream::connect(&env.socket_path).await.unwrap();
+    let held_conn_2 = UnixStream::connect(&env.socket_path).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // A 3ª conexão simultânea deve ser rejeitada fail-closed antes de alocar tarefa.
+    let saturated_resp = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    assert!(
+        matches!(
+            saturated_resp,
+            DaemonResponse::Error { ref code, ref message }
+                if code == "ipc_saturated" && message.contains("FAIL_CLOSED")
+        ),
+        "esperava erro ipc_saturated fail-closed, obteve {saturated_resp:?}"
+    );
+
+    // Libera 1 permit fechando uma conexão ativa; a próxima requisição deve passar.
+    drop(held_conn_1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let recovered_resp = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    assert!(
+        matches!(recovered_resp, DaemonResponse::Health(ref h) if h.ready),
+        "após liberar permit do semáforo, conexão IPC deve voltar a ser aceita: {recovered_resp:?}"
+    );
+
+    drop(held_conn_2);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("servidor IPC deve encerrar dentro do timeout")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn bind_restricted_unix_listener_rejects_symlink_and_enforces_0700_dir() {
+    use arkhe_jules_daemon::HardenedUnixIpcError;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let base = std::env::temp_dir().join(format!(
+        "arkhe-ipc-bind-hardening-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sock_dir = base.join("ipc-dir");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Arquivo regular no caminho do socket deve ser rejeitado sem remoção.
+    let regular_file = sock_dir.join("regular.sock");
+    std::fs::write(&regular_file, b"do-not-delete").unwrap();
+    let regular_err = bind_restricted_unix_listener(&regular_file).unwrap_err();
+    assert!(
+        matches!(
+            regular_err,
+            IpcError::Transport(HardenedUnixIpcError::NonSocketPath { .. })
+        ),
+        "arquivo regular deve retornar NonSocketPath, obteve {regular_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&regular_file).unwrap(),
+        b"do-not-delete",
+        "arquivo regular não pode ser sobrescrito nem removido"
+    );
+
+    // 2. Symlink apontando para arquivo regular (e symlink quebrado) devem ser rejeitados.
+    let symlink_path = sock_dir.join("symlink.sock");
+    std::os::unix::fs::symlink(&regular_file, &symlink_path).unwrap();
+    let symlink_err = bind_restricted_unix_listener(&symlink_path).unwrap_err();
+    assert!(
+        matches!(
+            symlink_err,
+            IpcError::Transport(HardenedUnixIpcError::SymlinkRejected { .. })
+        ),
+        "symlink de socket deve retornar SymlinkRejected, obteve {symlink_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&regular_file).unwrap(),
+        b"do-not-delete",
+        "alvo do symlink não pode ser tocado"
+    );
+
+    let dangling_symlink = sock_dir.join("dangling.sock");
+    std::os::unix::fs::symlink(base.join("nonexistent-target"), &dangling_symlink).unwrap();
+    let dangling_err = bind_restricted_unix_listener(&dangling_symlink).unwrap_err();
+    assert!(
+        matches!(
+            dangling_err,
+            IpcError::Transport(HardenedUnixIpcError::SymlinkRejected { .. })
+        ),
+        "symlink quebrado deve retornar SymlinkRejected, obteve {dangling_err:?}"
+    );
+
+    // 3. Diretório pai symlink deve ser rejeitado.
+    let symlink_parent = base.join("symlink-parent");
+    std::os::unix::fs::symlink(&sock_dir, &symlink_parent).unwrap();
+    let parent_symlink_err =
+        bind_restricted_unix_listener(&symlink_parent.join("daemon.sock")).unwrap_err();
+    assert!(
+        matches!(
+            parent_symlink_err,
+            IpcError::Transport(HardenedUnixIpcError::SymlinkRejected { .. })
+        ),
+        "diretório pai symlink deve retornar SymlinkRejected, obteve {parent_symlink_err:?}"
+    );
+
+    // 4. Diretório pai compartilhado pertencente a outro UID (ex.: /tmp) deve falhar fechado.
+    let shared_tmp_sock = std::env::temp_dir().join(format!(
+        "arkhe-ipc-shared-tmp-reject-{}.sock",
+        std::process::id()
+    ));
+    let shared_tmp_err = bind_restricted_unix_listener(&shared_tmp_sock).unwrap_err();
+    assert!(
+        matches!(
+            shared_tmp_err,
+            IpcError::Transport(HardenedUnixIpcError::InsecureParentPermissions { .. })
+        ),
+        "bind direto em /tmp deve ser rejeitado com InsecureParentPermissions, obteve {shared_tmp_err:?}"
+    );
+
+    // 5. Bind legítimo endurece o diretório pai para 0o700 e o socket para 0o600.
+    let valid_sock = sock_dir.join("daemon.sock");
+    let listener = bind_restricted_unix_listener(&valid_sock).unwrap();
+    let parent_mode = std::fs::symlink_metadata(&sock_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        parent_mode, 0o700,
+        "diretório pai do socket deve ter permissão 0o700"
+    );
+    let sock_meta = std::fs::symlink_metadata(&valid_sock).unwrap();
+    assert!(sock_meta.file_type().is_socket());
+    assert_eq!(
+        sock_meta.permissions().mode() & 0o777,
+        0o600,
+        "socket Unix deve ter permissão 0o600"
+    );
+
+    // 6. Re-bind sobre socket stale legítimo deve substituir apenas o socket com 0o600.
+    drop(listener);
+    let rebound = bind_restricted_unix_listener(&valid_sock).unwrap();
+    let rebound_meta = std::fs::symlink_metadata(&valid_sock).unwrap();
+    assert!(rebound_meta.file_type().is_socket());
+    assert_eq!(rebound_meta.permissions().mode() & 0o777, 0o600);
+    drop(rebound);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn ipc_hardened_uds_rejects_symlinks_non_sockets_and_enforces_0700_0600_perms() {
+    use arkhe_jules_daemon::HardenedUnixIpcError;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-daemon-uds-hardening-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Diretório pai 0o700 e socket 0o600 enforçados pelo módulo compartilhado.
+    let sock_dir = dir.join("restricted");
+    let sock_path = sock_dir.join("daemon.sock");
+    let listener = bind_restricted_unix_listener(&sock_path).unwrap();
+    let parent_mode = std::fs::symlink_metadata(&sock_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let sock_mode = std::fs::symlink_metadata(&sock_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(parent_mode, 0o700, "diretório pai do socket deve ser 0o700");
+    assert_eq!(sock_mode, 0o600, "arquivo de socket deve ser 0o600");
+    drop(listener);
+
+    // 2. Symlink no caminho do socket deve falhar fechado sem remover o alvo.
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, b"preserve").unwrap();
+    let link_sock = dir.join("link.sock");
+    symlink(&victim, &link_sock).unwrap();
+    let err = bind_restricted_unix_listener(&link_sock)
+        .expect_err("symlink no caminho do socket deve ser rejeitado fail-closed");
+    assert!(
+        matches!(
+            err,
+            IpcError::Transport(HardenedUnixIpcError::SymlinkRejected { .. })
+        ),
+        "erro esperado SymlinkRejected, obtido: {err:?}"
+    );
+    assert_eq!(std::fs::read(&victim).unwrap(), b"preserve");
+
+    // 3. Diretório pai symlink deve falhar fechado.
+    let real_parent = dir.join("real-dir");
+    std::fs::create_dir_all(&real_parent).unwrap();
+    let link_parent = dir.join("link-dir");
+    symlink(&real_parent, &link_parent).unwrap();
+    let err = bind_restricted_unix_listener(&link_parent.join("daemon.sock"))
+        .expect_err("diretório pai symlink deve ser rejeitado fail-closed");
+    assert!(
+        matches!(
+            err,
+            IpcError::Transport(HardenedUnixIpcError::SymlinkRejected { .. })
+        ),
+        "erro esperado SymlinkRejected no pai, obtido: {err:?}"
+    );
+
+    // 4. Arquivo regular no caminho do socket deve falhar fechado sem ser apagado.
+    let regular = dir.join("regular.sock");
+    std::fs::write(&regular, b"keep-regular").unwrap();
+    let err = bind_restricted_unix_listener(&regular)
+        .expect_err("arquivo regular no caminho do socket deve ser rejeitado fail-closed");
+    assert!(
+        matches!(
+            err,
+            IpcError::Transport(HardenedUnixIpcError::NonSocketPath { .. })
+        ),
+        "erro esperado NonSocketPath, obtido: {err:?}"
+    );
+    assert_eq!(std::fs::read(&regular).unwrap(), b"keep-regular");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ipc_enforces_pre_spawn_semaphore_saturation_and_recovers() {
+    use arkhe_jules_daemon::{run_unix_server_with_config, HardenedUnixServerConfig};
+
+    let env = TestEnv::new("pre-spawn-semaphore");
+    let service = env.build_service().await.unwrap();
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let held_permit = Arc::clone(&semaphore).acquire_owned().await.unwrap();
+
+    let config = HardenedUnixServerConfig::new("arkhe-jules-daemon-test", auth)
+        .with_max_concurrent_connections(1)
+        .with_semaphore(semaphore)
+        .with_io_timeout(Duration::from_secs(2))
+        .with_drain_timeout(Duration::from_secs(2));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_handle = tokio::spawn(run_unix_server_with_config(
+        listener,
+        service,
+        config,
+        MAX_IPC_FRAME_BYTES,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    // Com o único permit ocupado, nova conexão deve ser rejeitada pré-spawn com erro ipc_saturated.
+    let saturated_resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_ipc(&env.socket_path, &DaemonRequest::Health),
+    )
+    .await
+    .expect("conexão rejeitada pré-spawn não pode travar");
+    assert!(
+        matches!(
+            saturated_resp,
+            DaemonResponse::Error { ref code, ref message }
+                if code == "ipc_saturated" && message.contains("FAIL_CLOSED")
+        ),
+        "semáforo pré-spawn saturado deve retornar ipc_saturated fail-closed: {saturated_resp:?}"
+    );
+
+    // Após liberar o permit, o daemon volta a atender requisições normalmente.
+    drop(held_permit);
+    let resp = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    assert!(matches!(resp, DaemonResponse::Health(ref h) if h.ready));
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap().unwrap();
+    assert!(
+        !env.socket_path.exists(),
+        "socket do daemon deve ser removido ao encerrar"
+    );
+}
+
+#[tokio::test]
+async fn ipc_daemon_binary_rejects_f01_duplicate_keys_in_verifier_config() {
+    let env = TestEnv::new("verifier-cfg-f01-cli");
+    let bin = env!("CARGO_BIN_EXE_arkhe-jules-daemon");
+    let work_dir = std::env::temp_dir().join(format!(
+        "arkhe-daemon-f01-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let manifest_path = work_dir.join("manifest.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&env.manifest).unwrap(),
+    )
+    .unwrap();
+    let verifier_key_path = work_dir.join("verifier.key");
+    std::fs::write(&verifier_key_path, env.verifier_key.to_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&verifier_key_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let dup_cfg_path = work_dir.join("verifier-dup.json");
+    std::fs::write(
+        &dup_cfg_path,
+        r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]],"allowed_commands":[["true"]]}"#,
+    )
+    .unwrap();
+    let root_pubkey_hex = hex::encode(env.root_signing_key.verifying_key().as_bytes());
+
+    let out = tokio::process::Command::new(bin)
+        .env("JULES_API_KEY", "test-api-key")
+        .arg("--socket")
+        .arg(work_dir.join("daemon-f01.sock"))
+        .arg("--journal-path")
+        .arg(work_dir.join("journal-f01.db"))
+        .arg("--trust-root-manifest")
+        .arg(&manifest_path)
+        .arg("--root-pubkey-hex")
+        .arg(&root_pubkey_hex)
+        .arg("--kms-endpoint")
+        .arg("https://127.0.0.1:1")
+        .arg("--kms-key-version")
+        .arg(KMS_KEY_VERSION)
+        .arg("--safety-plane-socket")
+        .arg(&env.safety_plane_socket_path)
+        .arg("--verifier-config")
+        .arg(&dup_cfg_path)
+        .arg("--verifier-signing-key-path")
+        .arg(&verifier_key_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "binário arkhe-jules-daemon deve recusar SandboxVerifierConfig com chave JSON duplicada (F0.1)"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("F0.1") || stderr.contains("FAIL_CLOSED"),
+        "stderr esperado com rejeição F0.1/FAIL_CLOSED, recebido: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn verifier_config_rejects_duplicate_json_keys_f01() {
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-verifier-f01-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Chave duplicada no nível raiz.
+    let dup_root = dir.join("dup-root.json");
+    std::fs::write(
+        &dup_root,
+        r#"{"signer_key_id":"v1","signer_key_id":"v2","repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
+    )
+    .unwrap();
+    let err = load_verifier_config(&dup_root).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "chave duplicada na raiz deve falhar fechado sob F0.1: {err}"
+    );
+
+    // 2. Chave duplicada aninhada em repo_sources.
+    let dup_nested = dir.join("dup-nested.json");
+    std::fs::write(
+        &dup_nested,
+        r#"{"repo_sources":{"owner/demo":"/tmp/safe","owner/demo":"/tmp/evil"},"allowed_commands":[["cargo","test"]]}"#,
+    )
+    .unwrap();
+    let err = load_verifier_config(&dup_nested).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "chave duplicada aninhada deve falhar fechado sob F0.1: {err}"
+    );
+
+    // 3. Colisão de normalização Unicode NFC em chaves de objeto.
+    let nfc_collision = dir.join("nfc-collision.json");
+    std::fs::write(
+        &nfc_collision,
+        "{\"repo_sources\":{\"cafe\u{0301}\":\"/tmp/a\",\"caf\u{00e9}\":\"/tmp/b\"},\"allowed_commands\":[[\"cargo\",\"test\"]]}",
+    )
+    .unwrap();
+    let err = load_verifier_config(&nfc_collision).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "colisão NFC em chaves JSON deve falhar fechado sob F0.1: {err}"
+    );
+
+    // 4. Profundidade de aninhamento > 32 (DEFAULT_MAX_JSON_DEPTH).
+    let deep = dir.join("deep.json");
+    let deep_payload = format!("{}{}", "[".repeat(40), "]".repeat(40));
+    std::fs::write(&deep, deep_payload).unwrap();
+    let err = load_verifier_config(&deep).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "profundidade > 32 deve falhar fechado sob F0.1: {err}"
+    );
+
+    // 5. Surrogate UTF-16 inválido.
+    let bad_surrogate = dir.join("bad-surrogate.json");
+    std::fs::write(
+        &bad_surrogate,
+        r#"{"signer_key_id":"\uD800","repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
+    )
+    .unwrap();
+    let err = load_verifier_config(&bad_surrogate).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "surrogate UTF-16 isolado deve falhar fechado sob F0.1: {err}"
+    );
+
+    // 6. Tokens remanescentes após o objeto raiz.
+    let trailing = dir.join("trailing.json");
+    std::fs::write(
+        &trailing,
+        r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]} {"extra":true}"#,
+    )
+    .unwrap();
+    let err = load_verifier_config(&trailing).unwrap_err();
+    assert!(
+        err.to_string().contains("FAIL_CLOSED"),
+        "tokens remanescentes devem falhar fechado sob F0.1: {err}"
+    );
+
+    // 7. Configuração válida deve passar normalmente.
+    let valid = dir.join("valid.json");
+    std::fs::write(
+        &valid,
+        r#"{"repo_sources":{"owner/demo":"/tmp/demo"},"allowed_commands":[["cargo","test"]]}"#,
+    )
+    .unwrap();
+    let cfg = load_verifier_config(&valid).unwrap();
+    assert_eq!(
+        cfg.repo_sources.get("owner/demo").map(String::as_str),
+        Some("/tmp/demo")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

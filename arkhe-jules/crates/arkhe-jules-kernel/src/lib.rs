@@ -7,6 +7,7 @@ pub mod journal_store;
 pub mod policy;
 pub mod safety_plane;
 pub mod trust_root;
+pub mod uds_ipc;
 
 pub use arkhe_jules_journal::{
     LeaseToken, ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof,
@@ -50,4 +51,10 @@ pub use safety_plane::{
 pub use trust_root::{
     verify_worker_record_offline, OfflineAuditError, TrustRootError, TrustRootKeyEntry,
     TrustRootManifest, TRUST_ROOT_MANIFEST_DOMAIN,
+};
+pub use uds_ipc::{
+    authenticate_unix_peer, bind_hardened_unix_listener, run_hardened_unix_server,
+    AuthenticatedUnixPeer, HardenedUnixConnectionHandler, HardenedUnixIpcError,
+    HardenedUnixServerConfig, HardenedUnixServerReport, PeerAuthPolicy, SocketCleanupGuard,
+    DEFAULT_IPC_DRAIN_TIMEOUT, DEFAULT_IPC_IO_TIMEOUT, DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS,
 };
