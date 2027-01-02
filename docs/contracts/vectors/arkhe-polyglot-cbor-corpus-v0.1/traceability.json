@@ -2,7 +2,7 @@
   "package_id": "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1",
   "status": "FIXTURE_PACKAGE_DRAFT",
   "ssot_repository": "rafael-arkhe/arkhe-os",
-  "ssot_reference": "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0",
+  "ssot_reference": "rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252",
   "aos_cbor_c14n_1_reconciliation": {
     "aos_cp_vectors_path": "rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json",
     "aos_cp_vectors_sha256": "187753cde13f297885bfa87de151adeb5d6142018fbe849489811f43030200d5",

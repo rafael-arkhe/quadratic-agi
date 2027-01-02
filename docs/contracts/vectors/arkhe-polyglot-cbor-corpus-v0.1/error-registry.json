@@ -3,7 +3,7 @@
   "status": "FIXTURE_PACKAGE_DRAFT",
   "cbor_profile": "ARKHE-CBOR-C14N-1",
   "ssot_repository": "rafael-arkhe/arkhe-os",
-  "ssot_reference": "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0",
+  "ssot_reference": "rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252",
   "layers": {
     "cbor_parser_syntax": {
       "description_pt_br": "Camada de sintaxe, boa formação e codificação determinística CBOR (RFC 8949 §4.2 + ARKHE-CBOR-C14N-1 / AOS-CBOR-C14N-1): indefinite-length, inteiros/comprimentos não-mínimos, floats/NaN/Infinity/undefined, UTF-8 inválido ou não-NFC, chaves duplicadas/desordenadas/não inteiras, tags proibidas, trailing bytes e entrada truncada.",

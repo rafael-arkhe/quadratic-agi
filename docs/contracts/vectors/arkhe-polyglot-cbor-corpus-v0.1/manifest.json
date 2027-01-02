@@ -5,7 +5,7 @@
   "cbor_profile_version": "1.0.0",
   "rfc_reference": "RFC 8949 §4.2",
   "ssot_repository": "rafael-arkhe/arkhe-os",
-  "ssot_reference": "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0",
+  "ssot_reference": "rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252",
   "governance_locks": {
     "PARSERS_NOT_AUTHORIZED": true,
     "IMPLEMENTATION_NOT_AUTHORIZED": true,
@@ -45,7 +45,7 @@
     "aos_core_cddl_sha256": "256f2b8b2afe6ff326b3b443f5cdafdbcd544a81273b2213b8dd09fd1b924a5a",
     "competing_standard_created": false,
     "existing_vectors_modified": false,
-    "note_pt_br": "Espelho canônico em rafael-arkhe/quadratic-agi reconciliado byte a byte com rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0. ARKHE-CBOR-C14N-1 v1.0.0 reconcilia-se formalmente com AOS-CBOR-C14N-1 em rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json e rafael-arkhe/arkhe-os:docs/contracts/aos-core-v0.1.cddl sem criar padrão concorrente e sem alterar nenhum vetor existente.",
+    "note_pt_br": "Espelho canônico em rafael-arkhe/quadratic-agi reconciliado byte a byte com rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252. ARKHE-CBOR-C14N-1 v1.0.0 reconcilia-se formalmente com AOS-CBOR-C14N-1 em rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json e rafael-arkhe/arkhe-os:docs/contracts/aos-core-v0.1.cddl sem criar padrão concorrente e sem alterar nenhum vetor existente.",
     "reconciled_vector_mappings": {
       "CBOR-V011": "cbor-map-int-key-order",
       "CBOR-V014": "cose-sign1-local-cap-root.protected_cbor_hex",
