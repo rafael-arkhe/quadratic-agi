@@ -684,6 +684,70 @@ def test_standalone_app_snapshot_seis_camadas_tau_e_integridade_jcs(tmp_path: Pa
         usf_p7_studio.verify_usf_p7_standalone_app_snapshot(placeholder_tampered)
 
 
+def test_operational_profile_five_variants_jcs_parity_in_standalone_app_snapshot() -> None:
+    """Os 5 Perfis Operacionais serializam em JCS idêntico nos 4 repos e selam StandaloneAppSnapshot."""
+    from agi_core import usf_p7_studio
+    from agi_core.langgraph_contract import canonical_json_dumps
+    from agi_core.usf_p7_agi_contracts import (
+        OPERATIONAL_PROFILES,
+        OperationalProfile,
+        StandaloneAppSnapshot,
+        resolve_operational_profile,
+    )
+
+    assert (
+        canonical_json_dumps({"operational_profiles": list(OPERATIONAL_PROFILES)})
+        == '{"operational_profiles":["LOCAL_ONLINE","LOCAL_OFFLINE","DISTRIBUTED_CONNECTED","DEGRADED","RECOVERY"]}'
+    )
+    assert (
+        resolve_operational_profile(tau_status=AgiTauStatus.VERIFIED)
+        is OperationalProfile.LOCAL_ONLINE
+    )
+    assert (
+        resolve_operational_profile(tau_status=AgiTauStatus.VERIFIED, offline=True)
+        is OperationalProfile.LOCAL_OFFLINE
+    )
+    assert (
+        resolve_operational_profile(tau_status=AgiTauStatus.VERIFIED, p2p_connected=True)
+        is OperationalProfile.DISTRIBUTED_CONNECTED
+    )
+    assert resolve_operational_profile(tau_status=AgiTauStatus.HOLD) is OperationalProfile.DEGRADED
+    assert (
+        resolve_operational_profile(tau_status=AgiTauStatus.VERIFIED, quarantine_active=True)
+        is OperationalProfile.RECOVERY
+    )
+
+    for profile in OperationalProfile:
+        snap = usf_p7_studio.export_usf_p7_standalone_app_snapshot(
+            tau_status=AgiTauStatus.VERIFIED,
+            operational_profile=profile,
+        )
+        assert isinstance(snap, StandaloneAppSnapshot)
+        data = snap.to_dict()
+        assert data["operational_profile"] == profile.value
+        jcs = canonical_json_dumps(data)
+        assert f'"operational_profile":"{profile.value}"' in jcs
+        verified = usf_p7_studio.verify_usf_p7_standalone_app_snapshot(data)
+        assert verified.operational_profile is profile
+
+    # Fail-closed: perfil mutável com tau != VERIFIED deve ser rejeitado
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        usf_p7_studio.export_usf_p7_standalone_app_snapshot(
+            tau_status=AgiTauStatus.HOLD,
+            operational_profile=OperationalProfile.LOCAL_ONLINE,
+        )
+
+    # Adulteração do campo operational_profile quebra o digest JCS
+    snap_online = usf_p7_studio.export_usf_p7_standalone_app_snapshot(
+        tau_status=AgiTauStatus.VERIFIED,
+        operational_profile=OperationalProfile.LOCAL_ONLINE,
+    )
+    tampered_profile = dict(snap_online.to_dict())
+    tampered_profile["operational_profile"] = OperationalProfile.LOCAL_OFFLINE.value
+    with pytest.raises(usf_p7_studio.UsfBundleIntegrityError):
+        usf_p7_studio.verify_usf_p7_standalone_app_snapshot(tampered_profile)
+
+
 def test_fail_closed_tau_nao_verificado_em_agi_dispatch() -> None:
     """`evaluate_agi_action_dispatch` rejeita fail-closed sempre que `tau_status != VERIFIED`."""
     from agi_core.usf_p7_studio import evaluate_agi_action_dispatch
