@@ -112,6 +112,7 @@ USF_P7_STANDALONE_APP_SNAPSHOT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "canonicalization",
         "base_agi_snapshot_sha256",
         "tau_status",
+        "operational_profile",
         "tau_authority_enabled",
         "fail_closed_banner_required",
         "epistemic_claim_separation",
@@ -245,6 +246,50 @@ class AgiTauStatus(StrEnum):
     def is_inconclusive(self) -> bool:
         """Retorna True quando o estado epistêmico é explicitamente INCONCLUSIVE (`FC-10`)."""
         return self is AgiTauStatus.INCONCLUSIVE
+
+
+class OperationalProfile(StrEnum):
+    """Os 5 Perfis Operacionais canônicos do Standalone App AGI (`SA-I10`).
+
+    Serialização RFC 8785 JCS idêntica em `arkhe`, `arkhe-chain`, `arkhe-os` e `quadratic-agi`.
+    """
+
+    LOCAL_ONLINE = "LOCAL_ONLINE"
+    LOCAL_OFFLINE = "LOCAL_OFFLINE"
+    DISTRIBUTED_CONNECTED = "DISTRIBUTED_CONNECTED"
+    DEGRADED = "DEGRADED"
+    RECOVERY = "RECOVERY"
+
+    def allows_mutations(self) -> bool:
+        """Retorna True apenas para perfis operacionais fora de DEGRADED/RECOVERY."""
+        return self in {
+            OperationalProfile.LOCAL_ONLINE,
+            OperationalProfile.LOCAL_OFFLINE,
+            OperationalProfile.DISTRIBUTED_CONNECTED,
+        }
+
+
+OPERATIONAL_PROFILES: tuple[str, ...] = tuple(profile.value for profile in OperationalProfile)
+
+
+def resolve_operational_profile(
+    *,
+    tau_status: AgiTauStatus,
+    quarantine_active: bool = False,
+    p2p_connected: bool = False,
+    offline: bool = False,
+    degraded: bool = False,
+) -> OperationalProfile:
+    """Resolve deterministicamente o `OperationalProfile` em modo fail-closed."""
+    if quarantine_active:
+        return OperationalProfile.RECOVERY
+    if tau_status is not AgiTauStatus.VERIFIED or degraded:
+        return OperationalProfile.DEGRADED
+    if p2p_connected:
+        return OperationalProfile.DISTRIBUTED_CONNECTED
+    if offline:
+        return OperationalProfile.LOCAL_OFFLINE
+    return OperationalProfile.LOCAL_ONLINE
 
 
 class EvidenceProvenanceOrigin(StrEnum):
@@ -1569,6 +1614,7 @@ class StandaloneAppAgiSnapshot:
     canonicalization: str
     base_agi_snapshot_sha256: str
     tau_status: AgiTauStatus
+    operational_profile: OperationalProfile
     tau_authority_enabled: bool
     fail_closed_banner_required: bool
     epistemic_claim_separation: str
@@ -1598,7 +1644,17 @@ class StandaloneAppAgiSnapshot:
             raise ValueError(f"FAIL_CLOSED: canonicalization inválida: {self.canonicalization!r}.")
         if not isinstance(self.tau_status, AgiTauStatus):
             raise ValueError(f"FAIL_CLOSED: tau_status inválido: {self.tau_status!r}.")
+        if not isinstance(self.operational_profile, OperationalProfile):
+            raise ValueError(
+                f"FAIL_CLOSED: operational_profile inválido: {self.operational_profile!r}."
+            )
         expected_tau_authority = self.tau_status is AgiTauStatus.VERIFIED
+        if not expected_tau_authority and self.operational_profile.allows_mutations():
+            raise ValueError(
+                "FAIL_CLOSED: operational_profile "
+                f"{self.operational_profile.value!r} proibido quando tau_status != VERIFIED "
+                "(exige DEGRADED ou RECOVERY)."
+            )
         if self.tau_authority_enabled is not expected_tau_authority:
             raise ValueError(
                 "FAIL_CLOSED: tau_authority_enabled só pode ser True quando tau_status == VERIFIED."
@@ -1660,6 +1716,7 @@ class StandaloneAppAgiSnapshot:
             "canonicalization": self.canonicalization,
             "base_agi_snapshot_sha256": self.base_agi_snapshot_sha256,
             "tau_status": self.tau_status.value,
+            "operational_profile": self.operational_profile.value,
             "tau_authority_enabled": self.tau_authority_enabled,
             "fail_closed_banner_required": self.fail_closed_banner_required,
             "epistemic_claim_separation": self.epistemic_claim_separation,
@@ -1679,6 +1736,9 @@ class StandaloneAppAgiSnapshot:
             "p2p_boundary_profile": self.p2p_boundary_profile.value,
             "jcs_sha256": self.jcs_sha256,
         }
+
+
+StandaloneAppSnapshot = StandaloneAppAgiSnapshot
 
 
 # ---------------------------------------------------------------------------
@@ -2166,6 +2226,7 @@ class UsfP7StandaloneAppPort(Protocol):
         *,
         tau_status: AgiTauStatus = AgiTauStatus.HOLD,
         p2p_boundary_profile: P2pNodeProfile = P2pNodeProfile.BROWSER_NODE,
+        operational_profile: OperationalProfile | None = None,
         now_utc: str | None = None,
     ) -> StandaloneAppAgiSnapshot:
         """Exporta snapshot canônico de 6 camadas do Standalone App AGI selado por JCS SHA-256."""
@@ -2926,6 +2987,8 @@ __all__ = [
     "ModelRegistryPromotionRequest",
     "ModelRegistryPromotionVerdict",
     "ModelRegistryVerdict",
+    "OPERATIONAL_PROFILES",
+    "OperationalProfile",
     "P2CanonicalErrorCode",
     "P2RuntimeAndAdvSaManifestPort",
     "P2RuntimeErrorMapping",
@@ -2939,11 +3002,13 @@ __all__ = [
     "P2pWorkerStopObservation",
     "StandaloneAppAgiSnapshot",
     "StandaloneAppLayerSummary",
+    "StandaloneAppSnapshot",
     "UsfP7AgiSnapshot",
     "UsfP7AgiStudioPort",
     "UsfP7StandaloneAppPort",
     "WorkerContainmentState",
     "WormGraphNegSummary",
+    "resolve_operational_profile",
     "validate_arkhe_sdp1_envelope",
     "validate_depin_job_protocol_sequence",
     "validate_p2p_node_transport_boundary",

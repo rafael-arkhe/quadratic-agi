@@ -1422,19 +1422,15 @@ def test_fc10_local_aer_ideal_e_tau_inconclusive_bloqueiam_model_registry_e_dpg_
     assert "agi_core.copilot" not in sys.modules
 
 
-def test_sha256_prefixed_re_rejeita_newline_final_fail_closed() -> None:
-    """Regressão fail-closed: `_SHA256_PREFIXED_RE` ancorada com `\\A...\\Z` rejeita `\\n` final."""
-    from agi_core.usf_p7_studio import (
-        _SHA256_PREFIXED_RE,
-        _is_valid_sha256_prefixed_digest,
-    )
+def test_usf_p7_sha256_prefixed_digest_rejeita_newline_final_fail_closed() -> None:
+    """Falha fechado se `_is_valid_sha256_prefixed_digest` aceitar `\\n` final (bypass de `$`)."""
+    from agi_core.usf_p7_studio import _SHA256_PREFIXED_RE, _is_valid_sha256_prefixed_digest
 
-    valid_prefixed = f"sha256:{_sha256_hex(b'usf-p7-sha256-prefixed-strict')}"
-    assert _SHA256_PREFIXED_RE.fullmatch(valid_prefixed) is not None
+    valid_hex = _sha256_hex(b"usf-p7-trailing-newline-guard")
+    valid_prefixed = f"sha256:{valid_hex}"
     assert _is_valid_sha256_prefixed_digest(valid_prefixed) is True
-
-    assert _SHA256_PREFIXED_RE.match(valid_prefixed + "\n") is None
-    assert _SHA256_PREFIXED_RE.fullmatch(valid_prefixed + "\n") is None
-    assert _is_valid_sha256_prefixed_digest(valid_prefixed + "\n") is False
-    assert _is_valid_sha256_prefixed_digest("\n" + valid_prefixed) is False
+    assert _is_valid_sha256_prefixed_digest(f"{valid_prefixed}\n") is False
+    assert _is_valid_sha256_prefixed_digest(f"\n{valid_prefixed}") is False
+    assert _SHA256_PREFIXED_RE.match(f"{valid_prefixed}\n") is None
+    assert _SHA256_PREFIXED_RE.fullmatch(f"{valid_prefixed}\n") is None
     assert "agi_core.copilot" not in sys.modules

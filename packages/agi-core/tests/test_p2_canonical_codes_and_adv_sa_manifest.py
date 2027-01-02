@@ -511,35 +511,48 @@ print("OK_PYTHON_O_P4_R5")
     assert "OK_PYTHON_O_P4_R5" in completed.stdout
 
 
-def test_effect_ledger_jcs_rfc8785_paridade_e_regexes_rejeitam_newline_final() -> None:
-    """Paridade RFC 8785 de `_canonical_nfc_jcs_bytes` com `_jcs_canonical_bytes` e rejeição de `\\n` final."""
+def test_effect_ledger_rfc8785_jcs_e_rejeicao_newline_final_aaca_ids(tmp_path: Path) -> None:
+    """Falha fechado se `EffectLedger` não usar JCS RFC 8785 ou aceitar `\\n` final em IDs AACA."""
+    import sqlite3
+
     preexisting_modules = set(sys.modules)
     try:
         from agi_core.copilot import effect_ledger
+        from agi_core.copilot.effect_ledger import (
+            _AACA_ALGORITHM_ID_RE,
+            _AACA_GATE_ID_RE,
+            REASON_REJECTED_UNRECONCILED_FAILURE,
+            AacaOperationalSeamError,
+            AacaReconciliationRecord,
+            AacaReconciliationStatus,
+            EffectLedgerState,
+            SqliteProposalEffectLedger,
+            _jcs_canonical_bytes,
+            derive_operation_id,
+            validate_aaca_algorithm_id,
+            validate_aaca_gate_id,
+        )
 
+        # 1. Delete-first: helpers duplicados não-RFC-8785 não devem existir
+        assert not hasattr(effect_ledger, "_canonical_nfc_jcs_bytes")
         assert not hasattr(effect_ledger, "_normalize_nfc_value")
 
-        # 1. Ordenação de chaves por unidade de código UTF-16 (RFC 8785 §3.2.3):
-        #    U+1F600 (par substituto 0xD83D 0xDE00) ordena ANTES de U+E000 (0xE000).
-        utf16_payload = {"\ue000": 1, "\U0001f600": 2}
-        expected_utf16 = effect_ledger._jcs_canonical_bytes(utf16_payload)
-        assert expected_utf16 == '{"\U0001f600":2,"\ue000":1}'.encode()
-        assert effect_ledger._canonical_nfc_jcs_bytes(utf16_payload) == expected_utf16
+        # 2. RFC 8785: ordenação UTF-16-BE (U+1F600 antes de U+E000), floats ECMAScript e NFC
+        jcs_bytes = _jcs_canonical_bytes({"\ue000": 1.0, "\U0001f600": -0.0})
+        assert jcs_bytes == '{"\U0001f600":0,"\ue000":1}'.encode()
 
-        # 2. Formatação numérica ECMAScript Number::toString (RFC 8785 §3.2.2.3) + NFC
         numeric_payload = {
             "neg_zero": -0.0,
             "whole_float": 1.0,
             "large_float": 1e20,
             "cafe\u0301": "e\u0301",
         }
-        expected_numeric = effect_ledger._jcs_canonical_bytes(numeric_payload)
-        assert effect_ledger._canonical_nfc_jcs_bytes(numeric_payload) == expected_numeric
+        expected_numeric = _jcs_canonical_bytes(numeric_payload)
         assert b'"neg_zero":0' in expected_numeric
         assert b'"whole_float":1' in expected_numeric
         assert b'"large_float":100000000000000000000' in expected_numeric
 
-        # 3. Negativos fail-closed: NaN/Inf, inteiro fora da faixa segura IEEE-754, colisão NFC e surrogate
+        # 2b. Negativos fail-closed: NaN/Inf, inteiro fora da faixa segura IEEE-754, colisão NFC e surrogate
         for invalid_payload in (
             {"v": float("nan")},
             {"v": float("inf")},
@@ -548,22 +561,73 @@ def test_effect_ledger_jcs_rfc8785_paridade_e_regexes_rejeitam_newline_final() -
             {"e\u0301": 1, "\u00e9": 2},
             {"k": "\ud800"},
         ):
-            with pytest.raises(effect_ledger.AacaOperationalSeamError):
-                effect_ledger._canonical_nfc_jcs_bytes(invalid_payload)
+            with pytest.raises(AacaOperationalSeamError):
+                _jcs_canonical_bytes(invalid_payload)
 
-        # 4. Regexes AACA ancoradas com \A...\Z + .fullmatch() rejeitam '\n' final
-        assert effect_ledger._AACA_ALGORITHM_ID_RE.fullmatch("A1") is not None
-        assert effect_ledger._AACA_ALGORITHM_ID_RE.fullmatch("A23") is not None
-        assert effect_ledger._AACA_ALGORITHM_ID_RE.match("A1\n") is None
-        assert effect_ledger._AACA_ALGORITHM_ID_RE.fullmatch("A1\n") is None
-        assert effect_ledger.validate_aaca_algorithm_id("A1") == "A1"
+        # 3. Persistência real no SqliteProposalEffectLedger serializa floats 1.0/-0.0 via RFC 8785
+        db_path = tmp_path / "effect_ledger_jcs.sqlite3"
+        ledger = SqliteProposalEffectLedger(db_path)
 
-        assert effect_ledger._AACA_GATE_ID_RE.fullmatch("A-G0") is not None
-        assert effect_ledger._AACA_GATE_ID_RE.fullmatch("A-G8") is not None
-        assert effect_ledger._AACA_GATE_ID_RE.match("A-G0\n") is None
-        assert effect_ledger._AACA_GATE_ID_RE.fullmatch("A-G0\n") is None
-        assert effect_ledger.validate_aaca_gate_id("A-G0") == "A-G0"
+        for suffix, epoch_val, expected_token in (
+            ("pos-one", 1.0, '"recorded_at_epoch":1'),
+            ("neg-zero", -0.0, '"recorded_at_epoch":0'),
+        ):
+            idem_key = f"idem-jcs-{suffix}"
+            ledger.reserve(
+                idempotency_key=idem_key,
+                proposal_id=f"prop-{suffix}",
+                proposal_hash="0x" + ("12" * 32),
+                gate_address="0x" + ("34" * 20),
+            )
+            rec = AacaReconciliationRecord(
+                operation_id=derive_operation_id(idem_key),
+                idempotency_key=idem_key,
+                status=AacaReconciliationStatus.DIGEST_DIVERGENCE,
+                reconciled=False,
+                requires_hold=True,
+                requires_reaudit=True,
+                recommended_ledger_state="RECONCILIATION_REQUIRED",
+                reason_code=REASON_REJECTED_UNRECONCILED_FAILURE,
+                reason="divergence_jcs_check",
+                recorded_at_epoch=epoch_val,
+            )
+            ledger.transition(
+                idempotency_key=idem_key,
+                to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                reason="divergence_jcs_check",
+                aaca_reconciliation=rec,
+            )
+            with sqlite3.connect(db_path) as conn:
+                pe_json = conn.execute(
+                    "SELECT aaca_reconciliation_json FROM proposal_effects WHERE idempotency_key = ?",
+                    (idem_key,),
+                ).fetchone()[0]
+                ar_json = conn.execute(
+                    "SELECT reconciliation_json FROM aaca_reconciliations WHERE idempotency_key = ?",
+                    (idem_key,),
+                ).fetchone()[0]
+            assert expected_token in pe_json
+            assert expected_token in ar_json
+            assert '"recorded_at_epoch":1.0' not in pe_json
+            assert '"recorded_at_epoch":-0.0' not in pe_json
+
+        # 4. Regex \A...\Z + fullmatch() rejeita \n final em algorithm_id e gate_id
+        assert validate_aaca_algorithm_id("A1") == "A1"
+        assert validate_aaca_algorithm_id("A23") == "A23"
+        assert validate_aaca_gate_id("A-G0") == "A-G0"
+        assert validate_aaca_gate_id("A-G8") == "A-G8"
+
+        assert _AACA_ALGORITHM_ID_RE.match("A1\n") is None
+        assert _AACA_ALGORITHM_ID_RE.fullmatch("A1\n") is None
+        assert _AACA_GATE_ID_RE.match("A-G0\n") is None
+        assert _AACA_GATE_ID_RE.fullmatch("A-G0\n") is None
+        with pytest.raises(AacaOperationalSeamError, match="FAIL_CLOSED"):
+            validate_aaca_algorithm_id("A1\n")
+        with pytest.raises(AacaOperationalSeamError, match="FAIL_CLOSED"):
+            validate_aaca_gate_id("A-G0\n")
     finally:
         for mod_name in list(sys.modules):
-            if mod_name not in preexisting_modules and mod_name.startswith("agi_core.copilot"):
+            if mod_name not in preexisting_modules and (
+                mod_name.startswith("agi_core.copilot") or mod_name.startswith("agievm_verifier")
+            ):
                 sys.modules.pop(mod_name, None)
