@@ -1420,3 +1420,21 @@ def test_fc10_local_aer_ideal_e_tau_inconclusive_bloqueiam_model_registry_e_dpg_
     assert cli_json["evidence_origin"] == "local_aer_ideal"
     assert cli_json["tau_status"] == "INCONCLUSIVE"
     assert "agi_core.copilot" not in sys.modules
+
+
+def test_sha256_prefixed_re_rejeita_newline_final_fail_closed() -> None:
+    """Regressão fail-closed: `_SHA256_PREFIXED_RE` ancorada com `\\A...\\Z` rejeita `\\n` final."""
+    from agi_core.usf_p7_studio import (
+        _SHA256_PREFIXED_RE,
+        _is_valid_sha256_prefixed_digest,
+    )
+
+    valid_prefixed = f"sha256:{_sha256_hex(b'usf-p7-sha256-prefixed-strict')}"
+    assert _SHA256_PREFIXED_RE.fullmatch(valid_prefixed) is not None
+    assert _is_valid_sha256_prefixed_digest(valid_prefixed) is True
+
+    assert _SHA256_PREFIXED_RE.match(valid_prefixed + "\n") is None
+    assert _SHA256_PREFIXED_RE.fullmatch(valid_prefixed + "\n") is None
+    assert _is_valid_sha256_prefixed_digest(valid_prefixed + "\n") is False
+    assert _is_valid_sha256_prefixed_digest("\n" + valid_prefixed) is False
+    assert "agi_core.copilot" not in sys.modules

@@ -509,3 +509,61 @@ print("OK_PYTHON_O_P4_R5")
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
     assert "OK_PYTHON_O_P4_R5" in completed.stdout
+
+
+def test_effect_ledger_jcs_rfc8785_paridade_e_regexes_rejeitam_newline_final() -> None:
+    """Paridade RFC 8785 de `_canonical_nfc_jcs_bytes` com `_jcs_canonical_bytes` e rejeição de `\\n` final."""
+    preexisting_modules = set(sys.modules)
+    try:
+        from agi_core.copilot import effect_ledger
+
+        assert not hasattr(effect_ledger, "_normalize_nfc_value")
+
+        # 1. Ordenação de chaves por unidade de código UTF-16 (RFC 8785 §3.2.3):
+        #    U+1F600 (par substituto 0xD83D 0xDE00) ordena ANTES de U+E000 (0xE000).
+        utf16_payload = {"\ue000": 1, "\U0001f600": 2}
+        expected_utf16 = effect_ledger._jcs_canonical_bytes(utf16_payload)
+        assert expected_utf16 == '{"\U0001f600":2,"\ue000":1}'.encode()
+        assert effect_ledger._canonical_nfc_jcs_bytes(utf16_payload) == expected_utf16
+
+        # 2. Formatação numérica ECMAScript Number::toString (RFC 8785 §3.2.2.3) + NFC
+        numeric_payload = {
+            "neg_zero": -0.0,
+            "whole_float": 1.0,
+            "large_float": 1e20,
+            "cafe\u0301": "e\u0301",
+        }
+        expected_numeric = effect_ledger._jcs_canonical_bytes(numeric_payload)
+        assert effect_ledger._canonical_nfc_jcs_bytes(numeric_payload) == expected_numeric
+        assert b'"neg_zero":0' in expected_numeric
+        assert b'"whole_float":1' in expected_numeric
+        assert b'"large_float":100000000000000000000' in expected_numeric
+
+        # 3. Negativos fail-closed: NaN/Inf, inteiro fora da faixa segura IEEE-754, colisão NFC e surrogate
+        for invalid_payload in (
+            {"v": float("nan")},
+            {"v": float("inf")},
+            {"v": float("-inf")},
+            {"v": 1 << 53},
+            {"e\u0301": 1, "\u00e9": 2},
+            {"k": "\ud800"},
+        ):
+            with pytest.raises(effect_ledger.AacaOperationalSeamError):
+                effect_ledger._canonical_nfc_jcs_bytes(invalid_payload)
+
+        # 4. Regexes AACA ancoradas com \A...\Z + .fullmatch() rejeitam '\n' final
+        assert effect_ledger._AACA_ALGORITHM_ID_RE.fullmatch("A1") is not None
+        assert effect_ledger._AACA_ALGORITHM_ID_RE.fullmatch("A23") is not None
+        assert effect_ledger._AACA_ALGORITHM_ID_RE.match("A1\n") is None
+        assert effect_ledger._AACA_ALGORITHM_ID_RE.fullmatch("A1\n") is None
+        assert effect_ledger.validate_aaca_algorithm_id("A1") == "A1"
+
+        assert effect_ledger._AACA_GATE_ID_RE.fullmatch("A-G0") is not None
+        assert effect_ledger._AACA_GATE_ID_RE.fullmatch("A-G8") is not None
+        assert effect_ledger._AACA_GATE_ID_RE.match("A-G0\n") is None
+        assert effect_ledger._AACA_GATE_ID_RE.fullmatch("A-G0\n") is None
+        assert effect_ledger.validate_aaca_gate_id("A-G0") == "A-G0"
+    finally:
+        for mod_name in list(sys.modules):
+            if mod_name not in preexisting_modules and mod_name.startswith("agi_core.copilot"):
+                sys.modules.pop(mod_name, None)
