@@ -614,8 +614,26 @@ def test_juno_relayer_failover_rotates_fallback_nodes_and_enforces_10s_default_t
 
 def test_validate_rpc_url_public_contract_fail_closed() -> None:
     """Valida a interface pública `validate_rpc_url` contra SSRF, credenciais e HTTP inseguro."""
+    import os
+    import sys
+    import urllib.request
+    from unittest.mock import patch
+
+    import httpx
     from arkhe_juno_relayer import validate_rpc_url
+    from arkhe_juno_relayer.juno_skill_mcp import HttpEvmRpcTransport, HttpMcpTransport
+    from arkhe_juno_relayer.transport import (
+        _BLOCKED_METADATA_IPS,
+        _NO_REDIRECT_OPENER,
+    )
     from arkhe_juno_relayer.transport import validate_rpc_url as transport_validate_rpc_url
+    from arkhe_juno_relayer.uni7_client import UrllibUni7HttpTransport
+    from arkhe_juno_relayer.watcher import (
+        ActionGateEventWatcher,
+        EvmActionGateWatcher,
+        _evm_json_rpc,
+        _evm_json_rpc_batch,
+    )
 
     assert validate_rpc_url is transport_validate_rpc_url
     assert validate_rpc_url("  https://rpc.uni.junonetwork.io:443  ") == (
@@ -627,6 +645,8 @@ def test_validate_rpc_url_public_contract_fail_closed() -> None:
     with pytest.raises(ValueError, match="FAIL_CLOSED"):
         validate_rpc_url("http://127.0.0.1:8545", allow_loopback_http=False)
 
+    assert _BLOCKED_METADATA_IPS
+
     for blocked_url in (
         "",
         "   ",
@@ -634,6 +654,8 @@ def test_validate_rpc_url_public_contract_fail_closed() -> None:
         "file:///etc/passwd",
         "http://169.254.169.254/latest/meta-data/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "https://[FD00:EC2:0:0:0:0:0:254]/latest/meta-data/",
         "https://metadata.google.internal/computeMetadata/v1/",
         "https://metadata.azure.internal/",
         "http://0.0.0.0:8545",
@@ -644,6 +666,85 @@ def test_validate_rpc_url_public_contract_fail_closed() -> None:
     ):
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
             validate_rpc_url(blocked_url)
+
+    # Opener urllib deve ignorar proxies de ambiente (HTTP_PROXY/HTTPS_PROXY).
+    assert not any(
+        isinstance(handler, urllib.request.ProxyHandler) for handler in _NO_REDIRECT_OPENER.handlers
+    )
+    proxy_env = dict(os.environ)
+    proxy_env["HTTP_PROXY"] = "http://127.0.0.1:9999"
+    proxy_env["HTTPS_PROXY"] = "http://127.0.0.1:9999"
+    proxy_check = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import urllib.request; "
+                "from arkhe_juno_relayer.transport import _NO_REDIRECT_OPENER; "
+                "assert not any("
+                "isinstance(h, urllib.request.ProxyHandler) "
+                "for h in _NO_REDIRECT_OPENER.handlers)"
+            ),
+        ],
+        env=proxy_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proxy_check.returncode == 0, proxy_check.stderr
+
+    # Todos os clientes httpx.Client gerenciados internamente devem usar trust_env=False.
+    with HttpMcpTransport("https://rpc.uni.junonetwork.io:443") as mcp_transport:
+        assert mcp_transport._client._trust_env is False
+    with HttpEvmRpcTransport("https://rpc.uni.junonetwork.io:443") as evm_transport:
+        assert evm_transport._client._trust_env is False
+    with UrllibUni7HttpTransport() as uni7_transport:
+        assert uni7_transport._client._trust_env is False
+    with ActionGateEventWatcher(
+        rpc_url="https://rpc.uni.junonetwork.io:443",
+        source_chain="arbitrum-sepolia",
+        anchor_contract_address="0x" + "11" * 20,
+    ) as action_watcher:
+        assert action_watcher._http_client is not None
+        assert action_watcher._http_client._trust_env is False
+    with EvmActionGateWatcher(
+        rpc_url="https://rpc.uni.junonetwork.io:443",
+        anchor_address="0x" + "11" * 20,
+        source_chain="arbitrum-sepolia",
+    ) as evm_watcher:
+        assert evm_watcher._http_client is not None
+        assert evm_watcher._http_client._trust_env is False
+
+    # Clientes httpx.Client transitórios em _evm_json_rpc e _evm_json_rpc_batch também exigem trust_env=False.
+    transient_trust_env_flags: list[bool] = []
+    real_client_cls = httpx.Client
+
+    def _recording_client(*args: object, **kwargs: object) -> httpx.Client:
+        client = real_client_cls(
+            *args,  # type: ignore[arg-type]
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200,
+                    json=(
+                        [{"jsonrpc": "2.0", "id": 1, "result": "0x1"}]
+                        if request.content.startswith(b"[")
+                        else {"jsonrpc": "2.0", "id": 1, "result": "0x1"}
+                    ),
+                )
+            ),
+            **kwargs,  # type: ignore[arg-type]
+        )
+        transient_trust_env_flags.append(client._trust_env)
+        return client
+
+    with patch("arkhe_juno_relayer.watcher.httpx.Client", side_effect=_recording_client):
+        assert _evm_json_rpc("https://rpc.uni.junonetwork.io:443", "eth_blockNumber", []) == "0x1"
+        assert _evm_json_rpc_batch(
+            "https://rpc.uni.junonetwork.io:443",
+            [("eth_blockNumber", [])],
+        ) == ["0x1"]
+
+    assert transient_trust_env_flags == [False, False]
 
 
 def test_no_duplicate_http_url_validators_in_package() -> None:
