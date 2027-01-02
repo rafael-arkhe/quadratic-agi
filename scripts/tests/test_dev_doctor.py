@@ -1005,14 +1005,82 @@ def test_makefile_lint_uses_uv_frozen_ruff_and_passes_format_check() -> None:
         '["genesis.md"]` para manter o enforçamento de todos os `*.py`).'
     )
     ruff_format_cfg = ruff_cfg.get("format", {})
-    if isinstance(ruff_format_cfg, dict):
-        assert "exclude" not in ruff_format_cfg, (
-            "`[tool.ruff.format]` não deve excluir arquivos `*.py`, obtido: "
-            f"{ruff_format_cfg.get('exclude')!r}"
-        )
+    assert isinstance(ruff_format_cfg, dict), (
+        "Seção `[tool.ruff.format]` ausente ou inválida em `pyproject.toml`"
+    )
+    ruff_format_exclude = ruff_format_cfg.get("exclude", [])
+    assert isinstance(ruff_format_exclude, list) and "*.md" in ruff_format_exclude, (
+        "`pyproject.toml` deve declarar `[tool.ruff.format]` com `exclude` contendo `*.md` "
+        "para impedir reescrita de blocos fenced em documentação Markdown, "
+        f"obtido: {ruff_format_cfg!r}"
+    )
+    forbidden_py_excludes = {"*.py", "*.pyi", "**/*.py", "**/*.pyi"}
+    overlap = forbidden_py_excludes.intersection(ruff_format_exclude)
+    assert not overlap, (
+        "`[tool.ruff.format].exclude` não pode excluir código Python (`.py`/`.pyi`), "
+        f"encontrado: {sorted(overlap)}"
+    )
 
     uv_bin = shutil.which("uv")
     assert uv_bin is not None, "Binário `uv` ausente no ambiente"
+
+    with tempfile.TemporaryDirectory(prefix="ruff-format-contract-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        md_dir = tmp_path / "docs_only"
+        md_dir.mkdir()
+        (md_dir / "sample.md").write_text(
+            "# Exemplo\n\n```python\nx={'a':1,'b':2}\n```\n",
+            encoding="utf-8",
+        )
+        md_check = subprocess.run(
+            [
+                uv_bin,
+                "run",
+                "--frozen",
+                "--no-sync",
+                "ruff",
+                "format",
+                "--check",
+                "--config",
+                str(pyproject_path),
+                str(md_dir),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert md_check.returncode == 0, (
+            "`ruff format --check` deve ignorar arquivos Markdown (`*.md`) sob `pyproject.toml` "
+            f"(exit {md_check.returncode}):\nstdout:\n{md_check.stdout}\nstderr:\n{md_check.stderr}"
+        )
+
+        py_dir = tmp_path / "py_only"
+        py_dir.mkdir()
+        (py_dir / "unformatted.py").write_text("x={'a':1,'b':2}\n", encoding="utf-8")
+        py_check = subprocess.run(
+            [
+                uv_bin,
+                "run",
+                "--frozen",
+                "--no-sync",
+                "ruff",
+                "format",
+                "--check",
+                "--config",
+                str(pyproject_path),
+                str(py_dir),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert py_check.returncode != 0, (
+            "`ruff format --check` deve continuar reprovando arquivos `.py` fora do padrão "
+            "ao excluir `*.md`"
+        )
+
     format_check = subprocess.run(
         [uv_bin, "run", "--frozen", "--no-sync", "ruff", "format", "--check", "."],
         cwd=REPO_ROOT,
