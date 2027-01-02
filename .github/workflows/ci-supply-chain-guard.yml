@@ -36,9 +36,9 @@ permissions:
 jobs:
   supply-chain-guard:
     name: CI Supply Chain Audit
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml@6e1600a0249f5991e90d4de80ab94e9fbf887772 # main
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml@9853cb60d3b045c3d28e18995602f84796983f7f # main
     with:
-      guard_ref: 6e1600a0249f5991e90d4de80ab94e9fbf887772
+      guard_ref: 9853cb60d3b045c3d28e18995602f84796983f7f
       artifact_name: ci-supply-chain-report-quadratic-agi
 
   trivy-scan:
