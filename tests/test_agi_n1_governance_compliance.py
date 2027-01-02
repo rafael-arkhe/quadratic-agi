@@ -864,6 +864,99 @@ def test_external_verifiers_ast_forbids_assert_statements() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "bad_leaf_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "0x" + "aa" + (" " * 60) + "bb",
+        "aa" + (" " * 36) + "bb",
+        "0x" + "aa" + (" " * 36) + "bb",
+        "0x" + "aa" + ("\t" * 60) + "bb",
+        "0x" + "aa" + ("\n" * 60) + "bb",
+        "0x" + "aa" + ("\r\n" * 30) + "bb",
+    ],
+)
+def test_local_wormgraph_ledger_append_mmr_rejects_whitespace_and_truncated_hex(
+    bad_leaf_hex: str,
+) -> None:
+    """Falha fechada: `LocalWormGraphLedger._append_mmr` rejeita whitespace e hex truncado."""
+    from agi_n1_stages.governance.orchestrator import LocalWormGraphLedger
+
+    ledger = LocalWormGraphLedger()
+    with pytest.raises(ValueError):
+        ledger._append_mmr(bad_leaf_hex)
+    assert ledger._sequence == 0
+    assert ledger._peaks == {}
+
+
+@pytest.mark.parametrize(
+    ("target_field", "mutator_kind", "whitespace"),
+    [
+        ("proposal_signer_pubkey", "inject", " "),
+        ("proposal_signer_pubkey", "inject", "\t"),
+        ("proposal_signer_pubkey", "inject", "\n"),
+        ("proposal_signer_pubkey", "inject", "\r\n"),
+        ("proposal_signature", "inject", " "),
+        ("proposal_signature", "inject", "\t"),
+        ("proposal_signature", "inject", "\n"),
+        ("proposal_signature", "inject", "\r\n"),
+        ("proposal_signer_pubkey", "two_byte_64", " "),
+        ("proposal_signer_pubkey", "two_byte_40", " "),
+    ],
+)
+def test_external_verifier_rejects_whitespace_in_ed25519_hex_fields(
+    tmp_path: Path,
+    target_field: str,
+    mutator_kind: str,
+    whitespace: str,
+) -> None:
+    """Falha fechada em subprocesso isolado: `_verify_ed25519` rejeita whitespace ASCII em hex."""
+    orchestrator, consents = _build_orchestrator()
+    attendant_key = Ed25519PrivateKey.generate()
+    case = CaseInput(
+        case_id="case-hex-strict-01",
+        text="Consulta de fatura sem PII sensível para validação Ed25519.",
+        consent_scope="consent-lgpd-atendimento-v1",
+        risk_score_bps=1500,
+        complexity_bps=2500,
+        evidence_refs=("ev-hex-strict-01",),
+        evidence_coverage_bps=9500,
+        baseline_aht_ms=180_000,
+    )
+    outcome = orchestrator.process_case(case, now_epoch=NOW_EPOCH)
+    hd = orchestrator.record_human_decision(
+        receipt=outcome.receipt,
+        attendant_id="attendant-hex-01",
+        attendant_private_key=attendant_key,
+        decision_kind="APPROVED_BY_HUMAN",
+        final_action_payload="acao-final-humana:case-hex-strict-01",
+        baseline_aht_ms=case.baseline_aht_ms,
+        now_epoch=NOW_EPOCH,
+    )
+    bundle = copy.deepcopy(
+        {
+            "pinned_models": {"arkhe-copilot-n1": "1.1.0"},
+            "consent_scopes": [c.to_dict() for c in consents.values()],
+            "receipts": [outcome.receipt.to_dict()],
+            "human_decisions": [hd.to_dict()],
+        }
+    )
+    original_value = bundle["receipts"][0][target_field]
+    if mutator_kind == "inject":
+        mutated = original_value[:4] + whitespace + original_value[4:]
+    elif mutator_kind == "two_byte_64":
+        mutated = "aa" + (" " * 60) + "bb"
+    else:
+        mutated = "aa" + (" " * 36) + "bb"
+    bundle["receipts"][0][target_field] = mutated
+
+    rc, output = _run_external_verifier(bundle, tmp_path)
+    assert rc != 0, (
+        f"verify_agi_n1_compliance.py aceitou {target_field} com {mutator_kind}/{whitespace!r}: {output}"
+    )
+    assert output["ok"] is False
+
+
 def test_external_verifier_rejects_whitespace_smuggled_ed25519_hex(tmp_path: Path) -> None:
     """Teste consumidor fail-first: `_verify_ed25519` deve rejeitar whitespace ASCII em hex.
 

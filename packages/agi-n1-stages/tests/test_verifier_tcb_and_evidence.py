@@ -764,6 +764,23 @@ assert_tcb_isolated()
     )
 
 
+@pytest.mark.parametrize(
+    "bad_commitment",
+    [
+        "0x" + "aa" + (" " * 60) + "bb",
+        "0x" + "aa" + (" " * 36) + "bb",
+        "0x" + "aa" + ("\t" * 60) + "bb",
+        "0x" + "aa" + ("\n" * 60) + "bb",
+        "0x" + "aa" + ("\r\n" * 30) + "bb",
+        "0x" + "aa" + ("\r\n" * 18) + "bb",
+    ],
+)
+def test_verifier_is_hex_commitment_rejects_ascii_whitespace_bypass(bad_commitment: str) -> None:
+    """Falha fechada: `_is_hex_commitment` deve rejeitar whitespace ASCII em commitments hex."""
+    assert n1_verifier._is_hex_commitment(bad_commitment) is False
+    assert n1_verifier._is_hex_commitment("0x" + "ab" * 32) is True
+
+
 def test_verifier_is_hex_commitment_rejects_whitespace_and_blocks_pii_smuggling() -> None:
     """Teste consumidor fail-first: `_is_hex_commitment` deve rejeitar whitespace ASCII.
 
