@@ -1909,3 +1909,25 @@ def test_f01_strict_json_and_hex_rejects_shadowing_nan_and_whitespace(tmp_path: 
     rec_led = LedgerV0616(rec_path, anc)
     with pytest.raises(IntegrityError):
         rec_led.resume_from_recovery(signers["approver"], True)
+
+
+def test_consumer_rejects_trailing_newline_in_identifier_and_hex() -> None:
+    """Regressão fail-closed: SAFE_ID_RE, HEX64_RE e HEX64_ASCII_RE rejeitam '\\n' final."""
+    from agi_core.aaca_ledger.contracts import HEX64_ASCII_RE, HEX128_ASCII_RE, is_hex64
+
+    assert cl_mod.validate_identifier("obs-1", "principal_id") == "obs-1"
+    assert cl_mod.SAFE_ID_RE.match("obs-1\n") is None
+    assert cl_mod.SAFE_ID_RE.fullmatch("obs-1\n") is None
+    with pytest.raises(IntegrityError, match="INVALID_IDENTIFIER"):
+        cl_mod.validate_identifier("obs-1\n", "principal_id")
+    with pytest.raises(IntegrityError, match="INVALID_IDENTIFIER"):
+        PrincipalSigner.generate("obs-1\n", "observer")
+
+    valid_hex64 = "a" * 64
+    valid_hex128 = "a" * 128
+    assert is_hex64(valid_hex64) is True
+    assert is_hex64(valid_hex64 + "\n") is False
+    assert cl_mod.HEX64_RE.match(valid_hex64 + "\n") is None
+    assert HEX64_ASCII_RE.match(valid_hex64 + "\n") is None
+    assert HEX128_ASCII_RE.match(valid_hex128 + "\n") is None
+
