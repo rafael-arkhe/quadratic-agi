@@ -18,7 +18,7 @@ from collections.abc import Iterable
 from typing import Any, Protocol, runtime_checkable
 
 HEX64_ASCII_RE: re.Pattern[str] = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
-HEX128_ASCII_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{128}", re.ASCII)
+HEX128_ASCII_RE: re.Pattern[str] = re.compile(r"\A[0-9a-f]{128}\Z", re.ASCII)
 
 POLICY_VERSION: str = "ocrh-policy-v0.6.16"
 EVENT_SIGN_DOMAIN: str = "AACA-LEDGER-EVENT-v0.6.16"
@@ -84,7 +84,7 @@ def validate_hex_ascii(
     elif expected_length == 128:
         pattern = HEX128_ASCII_RE
     else:
-        pattern = re.compile(rf"[0-9a-f]{{{expected_length}}}", re.ASCII)
+        pattern = re.compile(rf"\A[0-9a-f]{{{expected_length}}}\Z", re.ASCII)
     if not isinstance(value, str) or pattern.fullmatch(value) is None:
         raise IntegrityError(f"INVALID_HEX_ASCII ({field_name}, expected_length={expected_length})")
     return value
