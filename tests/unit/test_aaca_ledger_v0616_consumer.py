@@ -1790,11 +1790,18 @@ def test_f01_strict_json_and_hex_rejects_shadowing_nan_and_whitespace(tmp_path: 
         with pytest.raises(IntegrityError):
             strict_json_loads(poisoned_json)
 
-    # 2. Validação estrita HEX64/ASCII (rejeita whitespace interno, newline final, uppercase e formatos inválidos)
+    # 2. Validação estrita HEX64/ASCII e SAFE_ID_RE (rejeita whitespace interno, newline final, uppercase e formatos inválidos)
     signers, ts = make_standard_pki()
     valid_priv_hex = signers["orchestrator"].private_key_hex()
     assert is_hex64(valid_priv_hex) is True
     assert is_hex64(valid_priv_hex + "\n") is False
+    assert cl_mod.HEX64_RE.match("a" * 64 + "\n") is None
+    assert cl_mod.HEX64_RE.fullmatch("a" * 64 + "\n") is None
+    assert cl_mod.validate_identifier("obs-1") == "obs-1"
+    with pytest.raises(IntegrityError):
+        cl_mod.validate_identifier("obs-1\n")
+    assert cl_mod.SAFE_ID_RE.match("obs-1\n") is None
+    assert cl_mod.SAFE_ID_RE.fullmatch("obs-1\n") is None
     assert is_hex64(" " + valid_priv_hex) is False
     assert is_hex64(valid_priv_hex.upper()) is False
     assert (

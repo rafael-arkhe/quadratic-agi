@@ -17,7 +17,7 @@ import unicodedata
 from collections.abc import Iterable
 from typing import Any, Protocol, runtime_checkable
 
-HEX64_ASCII_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}", re.ASCII)
+HEX64_ASCII_RE: re.Pattern[str] = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 HEX128_ASCII_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{128}", re.ASCII)
 
 POLICY_VERSION: str = "ocrh-policy-v0.6.16"
