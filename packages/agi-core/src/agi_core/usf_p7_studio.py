@@ -82,6 +82,7 @@ from agi_core.usf_p7_agi_contracts import (
     ECON_ISOLATION_TAG,
     ECON_ISOLATION_VIOLATION_CODE,
     ECON_ORIGIN_DOMAINS,
+    OPERATIONAL_PROFILES,
     P2_CANONICAL_ERROR_CODES,
     RESOURCE_PROVISIONING_ONLY,
     USF_P7_ADV_SA_MANIFEST_SCHEMA_VERSION,
@@ -150,6 +151,7 @@ from agi_core.usf_p7_agi_contracts import (
     ModelRegistryPromotionRequest,
     ModelRegistryPromotionVerdict,
     ModelRegistryVerdict,
+    OperationalProfile,
     P2CanonicalErrorCode,
     P2pBoundaryValidationRequest,
     P2pBoundaryValidationVerdict,
@@ -163,11 +165,13 @@ from agi_core.usf_p7_agi_contracts import (
     P2RuntimeErrorMapping,
     StandaloneAppAgiSnapshot,
     StandaloneAppLayerSummary,
+    StandaloneAppSnapshot,
     UsfP7AgiSnapshot,
     UsfP7AgiStudioPort,
     UsfP7StandaloneAppPort,
     WorkerContainmentState,
     WormGraphNegSummary,
+    resolve_operational_profile,
     validate_arkhe_sdp1_envelope,
     validate_depin_job_protocol_sequence,
     validate_p2p_node_transport_boundary,
@@ -3558,7 +3562,7 @@ _ISO8601_UTC_RE = re.compile(
     r"(?:\.(?P<frac>\d{1,9}))?"
     r"(?P<tz>[Zz]|[+-]\d{2}:\d{2})$"
 )
-_SHA256_PREFIXED_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_SHA256_PREFIXED_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z", re.ASCII)
 
 
 def _parse_iso8601_utc_ns(raw: str) -> int:
@@ -3588,7 +3592,7 @@ def _current_utc_iso8601() -> str:
 
 
 def _is_valid_sha256_prefixed_digest(value: Any) -> bool:
-    if not isinstance(value, str) or _SHA256_PREFIXED_RE.match(value) is None:
+    if not isinstance(value, str) or _SHA256_PREFIXED_RE.fullmatch(value) is None:
         return False
     return not _is_trivial_placeholder_sha256_hex(value[len("sha256:") :])
 
@@ -6702,6 +6706,7 @@ def export_usf_p7_standalone_app_snapshot(
     *,
     tau_status: AgiTauStatus = AgiTauStatus.HOLD,
     p2p_boundary_profile: P2pNodeProfile = P2pNodeProfile.BROWSER_NODE,
+    operational_profile: OperationalProfile | None = None,
     now_utc: str | None = None,
     output_path: Path | None = None,
 ) -> StandaloneAppAgiSnapshot:
@@ -6718,6 +6723,17 @@ def export_usf_p7_standalone_app_snapshot(
             code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
             rule_id="USF-P7-STANDALONE-SNAPSHOT",
         )
+    if operational_profile is not None and not isinstance(operational_profile, OperationalProfile):
+        raise UsfP7ContractError(
+            f"FAIL_CLOSED: operational_profile inválido: {operational_profile!r}.",
+            code=UsfP7RejectionCode.SNAPSHOT_CONTRACT_VIOLATED,
+            rule_id="USF-P7-STANDALONE-SNAPSHOT",
+        )
+    resolved_operational_profile = (
+        operational_profile
+        if operational_profile is not None
+        else resolve_operational_profile(tau_status=tau_status)
+    )
 
     base_agi_snapshot = export_usf_p7_agi_snapshot(tau_status=tau_status, now_utc=now_utc)
     normative_gates = _canonical_agi_normative_gates()
@@ -6856,6 +6872,7 @@ def export_usf_p7_standalone_app_snapshot(
         "canonicalization": USF_P7_AGI_CANONICALIZATION,
         "base_agi_snapshot_sha256": base_agi_snapshot.jcs_sha256,
         "tau_status": tau_status.value,
+        "operational_profile": resolved_operational_profile.value,
         "tau_authority_enabled": tau_authority_enabled,
         "fail_closed_banner_required": fail_closed_banner_required,
         "epistemic_claim_separation": AGI_EPISTEMIC_CLAIM_SEPARATION,
@@ -6880,6 +6897,7 @@ def export_usf_p7_standalone_app_snapshot(
         canonicalization=USF_P7_AGI_CANONICALIZATION,
         base_agi_snapshot_sha256=base_agi_snapshot.jcs_sha256,
         tau_status=tau_status,
+        operational_profile=resolved_operational_profile,
         tau_authority_enabled=tau_authority_enabled,
         fail_closed_banner_required=fail_closed_banner_required,
         epistemic_claim_separation=AGI_EPISTEMIC_CLAIM_SEPARATION,
@@ -7023,6 +7041,7 @@ def verify_usf_p7_standalone_app_snapshot(
             canonicalization=str(parsed["canonicalization"]),
             base_agi_snapshot_sha256=str(parsed["base_agi_snapshot_sha256"]),
             tau_status=AgiTauStatus(str(parsed["tau_status"])),
+            operational_profile=OperationalProfile(str(parsed["operational_profile"])),
             tau_authority_enabled=bool(parsed["tau_authority_enabled"]),
             fail_closed_banner_required=bool(parsed["fail_closed_banner_required"]),
             epistemic_claim_separation=str(parsed["epistemic_claim_separation"]),
@@ -7595,12 +7614,14 @@ class UsfP7StudioAdapter:
         *,
         tau_status: AgiTauStatus = AgiTauStatus.HOLD,
         p2p_boundary_profile: P2pNodeProfile = P2pNodeProfile.BROWSER_NODE,
+        operational_profile: OperationalProfile | None = None,
         now_utc: str | None = None,
     ) -> StandaloneAppAgiSnapshot:
         """Exporta snapshot canônico de 6 camadas do Standalone App AGI selado por JCS SHA-256."""
         return export_usf_p7_standalone_app_snapshot(
             tau_status=tau_status,
             p2p_boundary_profile=p2p_boundary_profile,
+            operational_profile=operational_profile,
             now_utc=now_utc,
         )
 
@@ -9359,6 +9380,10 @@ __all__ = [
     "UsfP7StandaloneAppPort",
     "StandaloneAppAgiSnapshot",
     "StandaloneAppLayerSummary",
+    "StandaloneAppSnapshot",
+    "OPERATIONAL_PROFILES",
+    "OperationalProfile",
+    "resolve_operational_profile",
     "ActionGateFunnelSummary",
     "AuditCalibrationO06Summary",
     "AGI_ADV_SA_14_FINDING_ID",
