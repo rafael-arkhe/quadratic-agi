@@ -6,7 +6,8 @@ Implementa:
   sob a política fail-closed `BrowserSandboxConfig` (allowlist obrigatória de
   domínios, proteção anti-SSRF sem redirecionamentos 3xx, teto de bytes, limite
   de sessões concorrentes e expiração automática por TTL).
-- Cliente `McpBrowserSidecarClient` que inicializa o servidor MCP em processo
+- Cliente `McpBrowserSidecarClient` (definido em `agi_core.mcp_browser_client` e
+  reexportado aqui por compatibilidade) que inicializa o servidor MCP em processo
   filho isolado (ou o binário nativo `arkhe-mcp` quando `server_command` ou
   `ARKHE_MCP_BIN` for informado) e expõe `as_tool_executor()` compatível com
   `LangGraphRunner`.

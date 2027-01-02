@@ -1,10 +1,9 @@
-"""Cliente IPC `stdio` para o sidecar MCP sandboxed de operações DOM (`browser.*`).
+"""Cliente MCP stdio (`McpBrowserSidecarClient`) para o sidecar DOM sandboxed (`browser.*`).
 
-Implementa `McpBrowserSidecarClient` e os auxiliares fail-closed de validação de
-binário e construção do ambiente isolado do processo filho
-(`ALLOWED_SIDECAR_HOST_ENV_KEYS`, `MAX_MCP_RPC_LINE_BYTES`,
-`validate_sidecar_binary_path` e `build_sidecar_env`), seguindo estritamente a
-disciplina JSON F0.1 (`canonical_json_dumps` e `strict_json_loads`).
+Inicializa o servidor MCP em processo filho isolado (`python -s -m agi_core.mcp_browser_sidecar`
+ou binário nativo validado via `ARKHE_MCP_BIN`), aplica ambiente mínimo sem segredos do host,
+impõe limites estritos de linha/timeout/ID JSON-RPC 2.0 e serialização/desserialização
+estritamente fail-closed conforme a disciplina F0.1 (`canonical_json_dumps` / `strict_json_loads`).
 """
 
 from __future__ import annotations
@@ -181,7 +180,7 @@ class McpBrowserSidecarClient:
             raise LangGraphContractError("FAIL_CLOSED: processo sidecar MCP encerrado.")
         try:
             wire = (canonical_json_dumps(payload) + "\n").encode("utf-8")
-        except LangGraphContractError as exc:
+        except (LangGraphContractError, TypeError, ValueError) as exc:
             raise LangGraphContractError(
                 f"FAIL_CLOSED: payload JSON-RPC inválido para o sidecar MCP: {exc}"
             ) from exc
