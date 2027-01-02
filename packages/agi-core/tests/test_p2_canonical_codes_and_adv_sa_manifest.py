@@ -537,9 +537,32 @@ def test_effect_ledger_rfc8785_jcs_e_rejeicao_newline_final_aaca_ids(tmp_path: P
         assert not hasattr(effect_ledger, "_canonical_nfc_jcs_bytes")
         assert not hasattr(effect_ledger, "_normalize_nfc_value")
 
-        # 2. RFC 8785: ordenação UTF-16-BE (U+1F600 antes de U+E000) e floats 1.0/-0.0 -> 1/0
+        # 2. RFC 8785: ordenação UTF-16-BE (U+1F600 antes de U+E000), floats ECMAScript e NFC
         jcs_bytes = _jcs_canonical_bytes({"\ue000": 1.0, "\U0001f600": -0.0})
         assert jcs_bytes == '{"\U0001f600":0,"\ue000":1}'.encode()
+
+        numeric_payload = {
+            "neg_zero": -0.0,
+            "whole_float": 1.0,
+            "large_float": 1e20,
+            "cafe\u0301": "e\u0301",
+        }
+        expected_numeric = _jcs_canonical_bytes(numeric_payload)
+        assert b'"neg_zero":0' in expected_numeric
+        assert b'"whole_float":1' in expected_numeric
+        assert b'"large_float":100000000000000000000' in expected_numeric
+
+        # 2b. Negativos fail-closed: NaN/Inf, inteiro fora da faixa segura IEEE-754, colisão NFC e surrogate
+        for invalid_payload in (
+            {"v": float("nan")},
+            {"v": float("inf")},
+            {"v": float("-inf")},
+            {"v": 1 << 53},
+            {"e\u0301": 1, "\u00e9": 2},
+            {"k": "\ud800"},
+        ):
+            with pytest.raises(AacaOperationalSeamError):
+                _jcs_canonical_bytes(invalid_payload)
 
         # 3. Persistência real no SqliteProposalEffectLedger serializa floats 1.0/-0.0 via RFC 8785
         db_path = tmp_path / "effect_ledger_jcs.sqlite3"
@@ -594,7 +617,9 @@ def test_effect_ledger_rfc8785_jcs_e_rejeicao_newline_final_aaca_ids(tmp_path: P
         assert validate_aaca_gate_id("A-G0") == "A-G0"
         assert validate_aaca_gate_id("A-G8") == "A-G8"
 
+        assert _AACA_ALGORITHM_ID_RE.match("A1\n") is None
         assert _AACA_ALGORITHM_ID_RE.fullmatch("A1\n") is None
+        assert _AACA_GATE_ID_RE.match("A-G0\n") is None
         assert _AACA_GATE_ID_RE.fullmatch("A-G0\n") is None
         with pytest.raises(AacaOperationalSeamError, match="FAIL_CLOSED"):
             validate_aaca_algorithm_id("A1\n")

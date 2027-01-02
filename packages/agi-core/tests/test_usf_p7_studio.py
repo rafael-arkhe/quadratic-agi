@@ -1430,4 +1430,7 @@ def test_usf_p7_sha256_prefixed_digest_rejeita_newline_final_fail_closed() -> No
     valid_prefixed = f"sha256:{valid_hex}"
     assert _is_valid_sha256_prefixed_digest(valid_prefixed) is True
     assert _is_valid_sha256_prefixed_digest(f"{valid_prefixed}\n") is False
+    assert _is_valid_sha256_prefixed_digest(f"\n{valid_prefixed}") is False
+    assert _SHA256_PREFIXED_RE.match(f"{valid_prefixed}\n") is None
     assert _SHA256_PREFIXED_RE.fullmatch(f"{valid_prefixed}\n") is None
+    assert "agi_core.copilot" not in sys.modules
