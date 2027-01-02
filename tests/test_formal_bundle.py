@@ -346,7 +346,7 @@ def test_verify_formal_bundle_rejects_duplicate_keys_nan_and_normalizes_nfc_dige
 _CBOR_CORPUS_DIR = ROOT / "docs" / "contracts" / "vectors" / "arkhe-polyglot-cbor-corpus-v0.1"
 _CBOR_CORPUS_PACKAGE_ID = "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1"
 _CBOR_CORPUS_SSOT_REPO = "rafael-arkhe/arkhe-os"
-_CBOR_CORPUS_SSOT_REF = "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0"
+_CBOR_CORPUS_SSOT_REF = "rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252"
 _CBOR_CORPUS_AOS_VECTORS_PATH = (
     "rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json"
 )
