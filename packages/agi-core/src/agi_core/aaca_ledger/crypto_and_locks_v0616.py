@@ -50,7 +50,7 @@ from agi_core.aaca_ledger.contracts import (
 )
 
 HEX64_RE = HEX64_ASCII_RE
-SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z", re.ASCII)
 _O_BIN = getattr(os, "O_BINARY", 0)
 
 
@@ -63,7 +63,7 @@ def is_pos_int(v) -> bool:
 
 
 def validate_identifier(val: object, field_name: str = "id") -> str:
-    if not isinstance(val, str) or not SAFE_ID_RE.match(val):
+    if not isinstance(val, str) or not SAFE_ID_RE.fullmatch(val):
         raise IntegrityError(f"INVALID_IDENTIFIER ({field_name}={val!r})")
     return val
 
