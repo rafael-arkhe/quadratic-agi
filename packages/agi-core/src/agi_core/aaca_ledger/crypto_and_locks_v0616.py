@@ -63,7 +63,7 @@ def is_pos_int(v) -> bool:
 
 
 def validate_identifier(val: object, field_name: str = "id") -> str:
-    if not isinstance(val, str) or SAFE_ID_RE.fullmatch(val) is None:
+    if not isinstance(val, str) or not SAFE_ID_RE.fullmatch(val):
         raise IntegrityError(f"INVALID_IDENTIFIER ({field_name}={val!r})")
     return val
 
