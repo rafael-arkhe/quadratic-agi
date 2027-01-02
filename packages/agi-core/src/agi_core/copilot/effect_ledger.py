@@ -80,8 +80,8 @@ CONTAINMENT_LEVEL_ORDER: Mapping[ContainmentLevel, int] = MappingProxyType(
 
 _ZERO_SHA256_HEX = "0" * 64
 _JCS_MAX_SAFE_INT = (1 << 53) - 1
-_AACA_ALGORITHM_ID_RE = re.compile(r"^A(?:[1-9]|1[0-9]|2[0-3])$")
-_AACA_GATE_ID_RE = re.compile(r"^A-G[0-8]$")
+_AACA_ALGORITHM_ID_RE = re.compile(r"\AA(?:[1-9]|1[0-9]|2[0-3])\Z", re.ASCII)
+_AACA_GATE_ID_RE = re.compile(r"\AA-G[0-8]\Z", re.ASCII)
 
 
 def _jcs_encode_number(value: int | float) -> str:
@@ -217,27 +217,6 @@ ALLOWED_RECONCILIATION_FIELDS: frozenset[str] = frozenset(
 )
 
 
-def _normalize_nfc_value(value: Any) -> Any:
-    """Normaliza recursivamente strings para UTF-8 NFC e rejeita floats não-finitos (NaN/Inf)."""
-    if isinstance(value, str):
-        return unicodedata.normalize("NFC", value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"Valor float não-finito não permitido em JSON canônico: {value!r}")
-        return value
-    if isinstance(value, Mapping):
-        normalized: dict[Any, Any] = {}
-        for key, item in value.items():
-            norm_key = unicodedata.normalize("NFC", key) if isinstance(key, str) else key
-            if norm_key in normalized:
-                raise ValueError(f"Colisão de chave após normalização NFC: {norm_key!r}")
-            normalized[norm_key] = _normalize_nfc_value(item)
-        return normalized
-    if isinstance(value, (list, tuple)):
-        return [_normalize_nfc_value(item) for item in value]
-    return value
-
-
 def _strict_load_ledger_json(raw: str, *, field_name: str) -> Any:
     """Desserializa coluna JSON do Effect Ledger via AACA/F0.1 convertendo erro para EffectLedgerError."""
     try:
@@ -246,18 +225,6 @@ def _strict_load_ledger_json(raw: str, *, field_name: str) -> Any:
         raise EffectLedgerError(
             f"FAIL_CLOSED: JSON inválido em {field_name} do Effect Ledger: {exc}"
         ) from exc
-
-
-def _canonical_nfc_jcs_bytes(payload: Any) -> bytes:
-    """Serializa payload em UTF-8 -> NFC -> JCS estrito rejeitando NaN/Inf (`allow_nan=False`)."""
-    normalized = _normalize_nfc_value(payload)
-    return json.dumps(
-        normalized,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
 
 
 class AacaOperationalSeamError(ValueError):
@@ -387,8 +354,8 @@ def validate_aaca_algorithm_id(value: Any, *, field_name: str = "algorithm_id") 
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant="AACA-S5",
         )
-    normalized = value.strip().upper()
-    if not _AACA_ALGORITHM_ID_RE.match(normalized):
+    normalized = value.upper()
+    if _AACA_ALGORITHM_ID_RE.fullmatch(normalized) is None:
         raise AacaOperationalSeamError(
             f"FAIL_CLOSED: campo '{field_name}' inválido ({value!r}); esperado A1..A23.",
             reason=REASON_REJECTED_NO_ADMISSION,
@@ -405,8 +372,8 @@ def validate_aaca_gate_id(value: Any, *, field_name: str = "gate_id") -> str:
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant="AACA-S5",
         )
-    normalized = value.strip().upper()
-    if not _AACA_GATE_ID_RE.match(normalized):
+    normalized = value.upper()
+    if _AACA_GATE_ID_RE.fullmatch(normalized) is None:
         raise AacaOperationalSeamError(
             f"FAIL_CLOSED: campo '{field_name}' inválido ({value!r}); esperado A-G0..A-G8.",
             reason=REASON_REJECTED_NO_ADMISSION,
@@ -1615,12 +1582,12 @@ class SqliteProposalEffectLedger:
                 ]
 
             receipt_json = (
-                _canonical_nfc_jcs_bytes(effective_receipt.to_dict()).decode("utf-8")
+                _jcs_canonical_bytes(effective_receipt.to_dict()).decode("utf-8")
                 if effective_receipt is not None
                 else None
             )
             human_decision_json = (
-                _canonical_nfc_jcs_bytes(effective_human_decision.to_dict()).decode("utf-8")
+                _jcs_canonical_bytes(effective_human_decision.to_dict()).decode("utf-8")
                 if effective_human_decision is not None
                 else None
             )
@@ -1637,7 +1604,7 @@ class SqliteProposalEffectLedger:
                     "FAIL_CLOSED: aaca_reconciliation deve ser instância de AacaReconciliationRecord"
                 )
             reconciliation_json = (
-                _canonical_nfc_jcs_bytes(effective_reconciliation.to_dict()).decode("utf-8")
+                _jcs_canonical_bytes(effective_reconciliation.to_dict()).decode("utf-8")
                 if effective_reconciliation is not None
                 else None
             )
@@ -1720,7 +1687,7 @@ class SqliteProposalEffectLedger:
         effective_epoch = (
             record.recorded_at_epoch if record.recorded_at_epoch > 0.0 else recorded_at_epoch
         )
-        payload_json = _canonical_nfc_jcs_bytes(record.to_dict()).decode("utf-8")
+        payload_json = _jcs_canonical_bytes(record.to_dict()).decode("utf-8")
         conn.execute(
             """
             INSERT INTO aaca_reconciliations (
@@ -1967,7 +1934,7 @@ class SqliteProposalEffectLedger:
                 raise EffectLedgerError(
                     "FAIL_CLOSED: registro desapareceu durante gravação de reconciliação AACA"
                 )
-            reconciliation_json = _canonical_nfc_jcs_bytes(rec_record.to_dict()).decode("utf-8")
+            reconciliation_json = _jcs_canonical_bytes(rec_record.to_dict()).decode("utf-8")
             conn.execute(
                 """
                 UPDATE proposal_effects
