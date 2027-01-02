@@ -3558,7 +3558,7 @@ _ISO8601_UTC_RE = re.compile(
     r"(?:\.(?P<frac>\d{1,9}))?"
     r"(?P<tz>[Zz]|[+-]\d{2}:\d{2})$"
 )
-_SHA256_PREFIXED_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_SHA256_PREFIXED_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 
 
 def _parse_iso8601_utc_ns(raw: str) -> int:
@@ -3588,7 +3588,7 @@ def _current_utc_iso8601() -> str:
 
 
 def _is_valid_sha256_prefixed_digest(value: Any) -> bool:
-    if not isinstance(value, str) or _SHA256_PREFIXED_RE.match(value) is None:
+    if not isinstance(value, str) or _SHA256_PREFIXED_RE.fullmatch(value) is None:
         return False
     return not _is_trivial_placeholder_sha256_hex(value[len("sha256:") :])
 
