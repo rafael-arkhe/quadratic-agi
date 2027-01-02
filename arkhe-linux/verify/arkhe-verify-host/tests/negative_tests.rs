@@ -1,4 +1,6 @@
-use arkhe_verify_host::{ArtifactVerification, OfflineTrustRoot, VerifyError};
+use arkhe_verify_host::{
+    ArtifactVerification, OfflineTrustRoot, VerifyError, MAX_BUNDLE_BYTES, MAX_TRUST_ROOT_BYTES,
+};
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use olpc_cjson::CanonicalFormatter;
 use openssl::asn1::{Asn1Integer, Asn1Time};
@@ -622,9 +624,13 @@ fn trust_root_rejects_unknown_fields_and_oversized_inputs() {
         VerifyError::SignatureInvalid
     );
 
-    // 2. Oversized valid OfflineTrustRoot JSON (> 1 MiB) must be rejected with SanitizationFailed
+    // 2. Oversized valid OfflineTrustRoot JSON (> MAX_TRUST_ROOT_BYTES) must be rejected with SanitizationFailed
     let valid_trust_root_json = serde_json::to_string(&trust_root).unwrap();
-    let oversized_trust_root_json = format!("{}{}", " ".repeat(1024 * 1024), valid_trust_root_json);
+    let oversized_trust_root_json = format!(
+        "{}{}",
+        " ".repeat(MAX_TRUST_ROOT_BYTES),
+        valid_trust_root_json
+    );
     assert_eq!(
         OfflineTrustRoot::from_json(&oversized_trust_root_json).unwrap_err(),
         VerifyError::SanitizationFailed
@@ -639,11 +645,11 @@ fn trust_root_rejects_unknown_fields_and_oversized_inputs() {
         VerifyError::SanitizationFailed
     );
 
-    // 3. Oversized valid --bundle JSON (> 1 MiB) must fail closed in CLI
+    // 3. Oversized valid --bundle JSON (> MAX_BUNDLE_BYTES) must fail closed in CLI
     let payload = b"arkhe-linux oversized bundle cli test";
     let (artifact_file, expected_hash) = setup_artifact(payload);
     let valid_bundle_json = build_cosign_bundle(&pki, payload, None, INTEGRATED_TIME);
-    let oversized_bundle_json = format!("{}{}", " ".repeat(1024 * 1024), valid_bundle_json);
+    let oversized_bundle_json = format!("{}{}", " ".repeat(MAX_BUNDLE_BYTES), valid_bundle_json);
 
     let mut oversized_bundle_file = NamedTempFile::new().unwrap();
     oversized_bundle_file
@@ -678,29 +684,50 @@ fn trust_root_rejects_unknown_fields_and_oversized_inputs() {
 fn verify_and_load_enforces_bounded_take_without_overshoot() {
     let pki = setup_pki(CERT_VALID_FROM, CERT_VALID_UNTIL);
 
-    // 1. Exact boundary (payload.len() == allowlist_max_bytes) must succeed
-    let exact_payload = b"arkhe-linux exact limit payload!";
-    let (exact_file, exact_hash) = setup_artifact(exact_payload);
-    let exact_bundle = build_cosign_bundle(&pki, exact_payload, None, INTEGRATED_TIME);
-    let mut verifier = ArtifactVerification::with_trust_root(pki.trust_root());
-    verifier.allowlist_max_bytes = exact_payload.len();
-    let loaded = verifier
-        .verify_and_load(exact_file.path(), &exact_hash, &exact_bundle)
-        .expect("artifact equal to allowlist_max_bytes must succeed");
-    assert_eq!(loaded, exact_payload);
+    // 1. Multi-chunk artifact (> 64 KiB) at exact boundary (payload.len() == allowlist_max_bytes)
+    // must succeed in both verify_and_load and verify_file_streaming
+    let payload = vec![0xA5u8; 130 * 1024 + 17];
+    let (file, expected_hash) = setup_artifact(&payload);
+    let bundle = build_cosign_bundle(&pki, &payload, None, INTEGRATED_TIME);
 
-    // 2. Limit + 1 on regular file must fail with SanitizationFailed
-    let over_payload = b"arkhe-linux exact limit payload!+";
-    let (over_file, over_hash) = setup_artifact(over_payload);
-    let over_bundle = build_cosign_bundle(&pki, over_payload, None, INTEGRATED_TIME);
+    let mut exact_verifier = ArtifactVerification::with_trust_root(pki.trust_root());
+    exact_verifier.allowlist_max_bytes = payload.len();
+    let loaded = exact_verifier
+        .verify_and_load(file.path(), &expected_hash, &bundle)
+        .expect("artifact at exact allowlist_max_bytes must pass verify_and_load");
+    assert_eq!(loaded, payload);
+
+    let streamed_len = exact_verifier
+        .verify_file_streaming(file.path(), &expected_hash, &bundle)
+        .expect("artifact at exact allowlist_max_bytes must pass verify_file_streaming");
+    assert_eq!(streamed_len, payload.len() as u64);
+
+    // 2. Limit - 1 on regular file must fail with SanitizationFailed in both paths
+    let mut tight_verifier = ArtifactVerification::with_trust_root(pki.trust_root());
+    tight_verifier.allowlist_max_bytes = payload.len() - 1;
     assert_eq!(
-        verifier
-            .verify_and_load(over_file.path(), &over_hash, &over_bundle)
+        tight_verifier
+            .verify_and_load(file.path(), &expected_hash, &bundle)
+            .unwrap_err(),
+        VerifyError::SanitizationFailed
+    );
+    assert_eq!(
+        tight_verifier
+            .verify_file_streaming(file.path(), &expected_hash, &bundle)
             .unwrap_err(),
         VerifyError::SanitizationFailed
     );
 
-    // 3. FIFO stream (metadata.len() == 0) must stop after take(limit + 1) without overshooting
+    // 3. verify_file_streaming must reject HashMismatch fail-closed
+    let wrong_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+    assert_eq!(
+        exact_verifier
+            .verify_file_streaming(file.path(), wrong_hash, &bundle)
+            .unwrap_err(),
+        VerifyError::HashMismatch
+    );
+
+    // 4. FIFO stream (metadata.len() == 0) must stop after take(limit + 1) without overshooting
     #[cfg(unix)]
     {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -735,8 +762,9 @@ fn verify_and_load_enforces_bounded_take_without_overshoot() {
             (written, hit_broken_pipe)
         });
 
-        verifier.allowlist_max_bytes = 64;
-        let result = verifier.verify_and_load(&fifo_path, &exact_hash, &exact_bundle);
+        let mut fifo_verifier = ArtifactVerification::with_trust_root(pki.trust_root());
+        fifo_verifier.allowlist_max_bytes = 64;
+        let result = fifo_verifier.verify_and_load(&fifo_path, &expected_hash, &bundle);
         assert_eq!(result.unwrap_err(), VerifyError::SanitizationFailed);
 
         let (written, hit_broken_pipe) = writer.join().expect("fifo writer thread panicked");

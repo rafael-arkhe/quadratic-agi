@@ -13,7 +13,7 @@ use sigstore_protobuf_specs::dev::sigstore::bundle::v1::{
 };
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
@@ -35,18 +35,20 @@ pub enum VerifyError {
     IoError,
 }
 
-const MAX_TRUST_ROOT_BYTES: usize = 1024 * 1024; // 1 MiB
+/// Tamanho máximo permitido ao ler um arquivo de `trust root` offline (1 MiB).
+pub const MAX_TRUST_ROOT_BYTES: usize = 1024 * 1024;
 
-fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VerifyError> {
-    let file = File::open(path).map_err(|_| VerifyError::IoError)?;
-    let metadata = file.metadata().map_err(|_| VerifyError::IoError)?;
-    if metadata.is_file() && metadata.len() > max_bytes as u64 {
-        return Err(VerifyError::SanitizationFailed);
-    }
+/// Tamanho máximo permitido ao ler um arquivo de bundle Sigstore no CLI (1 MiB).
+pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 
+/// Tamanho do buffer fixo usado no cálculo de SHA-256 em streaming (64 KiB).
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+fn read_reader_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, VerifyError> {
     let limit = (max_bytes as u64).saturating_add(1);
     let mut content = Vec::new();
-    file.take(limit)
+    reader
+        .take(limit)
         .read_to_end(&mut content)
         .map_err(|_| VerifyError::IoError)?;
     if content.len() > max_bytes {
@@ -55,6 +57,20 @@ fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VerifyErr
     Ok(content)
 }
 
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VerifyError> {
+    let file = File::open(path).map_err(|_| VerifyError::IoError)?;
+    let metadata = file.metadata().map_err(|_| VerifyError::IoError)?;
+    if metadata.is_file() && metadata.len() > max_bytes as u64 {
+        return Err(VerifyError::SanitizationFailed);
+    }
+    read_reader_bounded(file, max_bytes)
+}
+
+/// Lê um arquivo UTF-8 com limite estrito de bytes via `File::open` + `Read::take(max_bytes + 1)`.
+pub fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, VerifyError> {
+    let bytes = read_file_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| VerifyError::SanitizationFailed)
+}
 /// Offline trust root material for fail-closed Sigstore verification without network access.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,8 +99,7 @@ impl OfflineTrustRoot {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, VerifyError> {
-        let bytes = read_file_bounded(path, MAX_TRUST_ROOT_BYTES)?;
-        let raw = String::from_utf8(bytes).map_err(|_| VerifyError::SanitizationFailed)?;
+        let raw = read_bounded_utf8_file(path, MAX_TRUST_ROOT_BYTES)?;
         Self::from_json(&raw)
     }
 }
@@ -170,10 +185,7 @@ impl ArtifactVerification {
         let content = read_file_bounded(filepath, self.allowlist_max_bytes)?;
 
         // Gate 1: Hash Calculation and Verification
-        let mut hasher = Sha256::new();
-        hasher.update(&content);
-        let result = hasher.finalize();
-        let computed_hash = hex::encode(result);
+        let computed_hash = hex::encode(Sha256::digest(&content));
 
         if computed_hash != expected_hash {
             return Err(VerifyError::HashMismatch);
@@ -186,16 +198,85 @@ impl ArtifactVerification {
             .ok_or(VerifyError::SignatureInvalid)?;
         let parsed_trust = ParsedTrustRoot::from_offline(trust_root)?;
 
+        self.verify_bundle_bytes(&content, &computed_hash, bundle_content, &parsed_trust)?;
+        Ok(content)
+    }
+
+    /// Verifica um artefato em disco usando SHA-256 em streaming com buffer fixo de 64 KiB
+    /// e leitura estritamente limitada antes da verificação criptográfica do bundle Sigstore.
+    pub fn verify_file_streaming(
+        &self,
+        filepath: &Path,
+        expected_hash: &str,
+        bundle_content: &str,
+    ) -> Result<u64, VerifyError> {
+        // Gate 0 + Gate 1: abertura única + streaming SHA-256 com buffer fixo de 64 KiB (O(1) espaço)
+        let mut file = File::open(filepath).map_err(|_| VerifyError::IoError)?;
+        let max_bytes_u64 = self.allowlist_max_bytes as u64;
+        let mut bounded = (&mut file).take(max_bytes_u64.saturating_add(1));
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; STREAM_CHUNK_BYTES];
+        let mut total_bytes: u64 = 0;
+
+        loop {
+            let n = bounded.read(&mut buf).map_err(|_| VerifyError::IoError)?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes
+                .checked_add(n as u64)
+                .ok_or(VerifyError::SanitizationFailed)?;
+            if total_bytes > max_bytes_u64 {
+                return Err(VerifyError::SanitizationFailed);
+            }
+            hasher.update(&buf[..n]);
+        }
+
+        let computed_hash = hex::encode(hasher.finalize());
+        if computed_hash != expected_hash {
+            return Err(VerifyError::HashMismatch);
+        }
+
+        // Falha fechada antes de alocar qualquer buffer para assinatura se o trust root for inválido
+        let trust_root = self
+            .trust_root
+            .as_ref()
+            .ok_or(VerifyError::SignatureInvalid)?;
+        let parsed_trust = ParsedTrustRoot::from_offline(trust_root)?;
+
+        // Gate 2 & Gate 3: sigstore 0.10 exige &[u8] na verificação de assinatura;
+        // rebobinamos o mesmo descritor já aberto com leitura estritamente limitada e rechecagem
+        // de tamanho e digest para impedir mutação concorrente.
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| VerifyError::IoError)?;
+        let content = read_reader_bounded(&mut file, self.allowlist_max_bytes)?;
+        if content.len() as u64 != total_bytes {
+            return Err(VerifyError::SanitizationFailed);
+        }
+        if hex::encode(Sha256::digest(&content)) != computed_hash {
+            return Err(VerifyError::HashMismatch);
+        }
+
+        self.verify_bundle_bytes(&content, &computed_hash, bundle_content, &parsed_trust)?;
+        Ok(total_bytes)
+    }
+
+    fn verify_bundle_bytes(
+        &self,
+        content: &[u8],
+        computed_hash: &str,
+        bundle_content: &str,
+        parsed_trust: &ParsedTrustRoot,
+    ) -> Result<(), VerifyError> {
         // Gate 2 & Gate 3: Cryptographic Sigstore Bundle, Fulcio Chain, Signature, and Rekor Binding
         if let Ok(cosign_bundle) = serde_json::from_str::<SignedArtifactBundle>(bundle_content) {
-            self.verify_cosign_bundle(
+            return self.verify_cosign_bundle(
                 bundle_content,
                 &cosign_bundle,
-                &content,
-                &computed_hash,
-                &parsed_trust,
-            )?;
-            return Ok(content);
+                content,
+                computed_hash,
+                parsed_trust,
+            );
         }
 
         if let Ok(pb_bundle) = serde_json::from_str::<SigstoreBundle>(bundle_content) {
@@ -205,8 +286,12 @@ impl ArtifactVerification {
                 && pb_bundle.verification_material.is_some()
                 && pb_bundle.content.is_some()
             {
-                self.verify_protobuf_bundle(&pb_bundle, &content, &computed_hash, &parsed_trust)?;
-                return Ok(content);
+                return self.verify_protobuf_bundle(
+                    &pb_bundle,
+                    content,
+                    computed_hash,
+                    parsed_trust,
+                );
             }
         }
 
